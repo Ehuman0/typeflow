@@ -1,0 +1,70 @@
+namespace typeflow;
+
+pub struct Theme {
+    pub is_dark: bool
+    pub name: str
+    pub bg: ui.Color
+    pub surface: ui.Color
+    pub surface_hover: ui.Color
+    pub border: ui.Color
+    pub accent: ui.Color
+    pub secondary: ui.Color
+    pub text: ui.Color
+    pub muted: ui.Color
+    pub error: ui.Color
+    pub on_accent: ui.Color
+}
+
+fn rgb(hex: u32) -> ui.Color {
+    ui.Color.from_rgb(hex, 1.0f32)
+}
+
+pub fn get_theme(id: ThemeId) -> Theme {
+    match id {
+        // Monkeytype-inspired dark theme with #afafda accent
+        .MonkeyLavender => Theme {
+            is_dark: true,
+            name: "Monkeytype (#afafda)",
+            bg: rgb(0x323437u32),
+            surface: rgb(0x2C2E31u32),
+            surface_hover: rgb(0x3A3D41u32),
+            border: rgb(0x45484Du32),
+            accent: rgb(0xAFAFDAu32),
+            secondary: rgb(0xAFAFDAu32),
+            text: rgb(0xD1D0C5u32),
+            muted: rgb(0x646669u32),
+            error: rgb(0xCA4754u32),
+            on_accent: rgb(0x1E1F22u32),
+        }
+        // #6579BE & #eab099 Dark
+        .PeriwinkleDark => Theme {
+            is_dark: true,
+            name: "Periwinkle & Peach Dark",
+            bg: rgb(0x181A24u32),
+            surface: rgb(0x222536u32),
+            surface_hover: rgb(0x2B2F45u32),
+            border: rgb(0x353A54u32),
+            accent: rgb(0x6579BEu32),
+            secondary: rgb(0xEAB099u32),
+            text: rgb(0xEEF0F8u32),
+            muted: rgb(0x7C829Eu32),
+            error: rgb(0xE06C75u32),
+            on_accent: rgb(0xFFFFFFu32),
+        }
+        // #6579BE & #eab099 Light
+        .PeriwinkleLight => Theme {
+            is_dark: false,
+            name: "Periwinkle & Peach Light",
+            bg: rgb(0xF6F7FBu32),
+            surface: rgb(0xFFFFFFu32),
+            surface_hover: rgb(0xEBEEF7u32),
+            border: rgb(0xD8DCEAu32),
+            accent: rgb(0x6579BEu32),
+            secondary: rgb(0xEAB099u32),
+            text: rgb(0x222536u32),
+            muted: rgb(0x888EA8u32),
+            error: rgb(0xC94A4Au32),
+            on_accent: rgb(0xFFFFFFu32),
+        }
+    }
+}

@@ -1,0 +1,67 @@
+namespace typeflow;
+
+@derive(Eq, Show, std.Json)
+pub struct HistoryEntry {
+    pub date: str
+    pub mode: str
+    pub wpm: u64
+    pub accuracy: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SavedDoc {
+    pub name: str
+    pub path: str
+    pub chunk_idx: u64
+    pub total_chunks: u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ThemeId {
+    MonkeyLavender
+    PeriwinkleDark
+    PeriwinkleLight
+}
+
+@derive(std.Json)
+pub struct AppStore {
+    pub theme: ThemeId = .MonkeyLavender
+    pub volume: f64 = 0.85
+    pub github_repo: str = ""
+    pub auto_update: bool = false
+    pub last_update_check_ms: u64 = 0u64
+    pub history: Vec<HistoryEntry> = []
+    pub docs: Vec<SavedDoc> = []
+    pub playlist: Vec<Track> = []
+}
+
+pub fn app_data_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("APPDATA") is .Some(base) {
+        std.path.join(base, "TypeFlow")
+    } else {
+        "TypeFlowData"
+    }
+}
+
+pub fn audio_cache_dir() -> str needs { std.sys.Env } {
+    std.path.join(app_data_dir(), "audio_cache")
+}
+
+pub fn load_store() -> AppStore needs { std.sys.Env, std.sys.Fs } {
+    let dir = app_data_dir()
+    let path = std.path.join(dir, "data.json")
+    let exists = std.sys.Fs.exists(path) catch { _ => false }
+    if !exists {
+        return AppStore {}
+    }
+    let raw = std.sys.Fs.read_text(path) catch { _ => return AppStore {} }
+    std.json.decode<AppStore>(raw) catch { _ => AppStore {} }
+}
+
+pub fn save_store(store: AppStore) needs { std.sys.Env, std.sys.Fs } {
+    let dir = app_data_dir()
+    std.sys.Fs.make_dir_all(dir.clone()) catch { _ => return }
+    let path = std.path.join(dir, "data.json")
+    let json_str = std.json.encode<AppStore>(store)
+    let _ = std.sys.write_text(path, json_str) catch { _ => () }
+}

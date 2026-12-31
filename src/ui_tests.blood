@@ -1,0 +1,69 @@
+namespace typeflow;
+
+test "headless UI renders all tabs and themes without glitches" {
+    let w = ui.Scene.open<Msg>(512u64, 1020.0f32, 680.0f32)
+    let sh = ui.FakeShell {}
+    let txt = ui.OutlineText {}
+
+    let store = AppStore {
+        docs: [SavedDoc { name: "sample", path: "sample.pdf", chunk_idx: 0u64, total_chunks: 3u64 }],
+        playlist: [Track { title: "Lo-Fi Beat", source: "beat.mp3", local_path: "beat.mp3", kind: .Local }],
+        history: [HistoryEntry { date: "2027-01-01", mode: "30s", wpm: 72u64, accuracy: 98u64 }],
+    }
+    let state = AppState {
+        store,
+        typing: TypingState.new_doc("the quick brown fox jumps over the lazy dog"),
+    }
+
+    let tabs: Vec<Tab> = [Tab.Type, Tab.Documents, Tab.Playlist, Tab.History, Tab.Updates].to_vec()
+    let themes: Vec<ThemeId> = [ThemeId.MonkeyLavender, ThemeId.PeriwinkleDark, ThemeId.PeriwinkleLight].to_vec()
+
+    for ti in 0u64..themes.len() {
+        state.store.theme = themes[ti]
+        for tab_i in 0u64..tabs.len() {
+            state.tab = tabs[tab_i]
+            w.invalidate()
+            let _ = w.step_with(state, mut sh, txt, |s, mut v| { draw(s, mut v) })
+            assert(sh.quads > 0u64)
+            assert(sh.runs > 0u64)
+        }
+    }
+}
+
+test "steady state typing draw has bounded allocations (no memory leak)" {
+    let w = ui.Scene.open<Msg>(512u64, 1020.0f32, 680.0f32)
+    let sh = ui.FakeShell {}
+    let txt = ui.OutlineText {}
+    let state = AppState {
+        store: AppStore {},
+        typing: TypingState.new_doc("typing steady state frame check without leaking heap memory across redraws"),
+    }
+
+    // Warm up two frames
+    let _ = w.step_with(state, mut sh, txt, |s, mut v| { draw(s, mut v) })
+    w.invalidate()
+    let _ = w.step_with(state, mut sh, txt, |s, mut v| { draw(s, mut v) })
+
+    let before = std.perf.heap_allocs()
+    for _ in 0u64..10u64 {
+        w.invalidate()
+        let _ = w.step_with(state, mut sh, txt, |s, mut v| { draw(s, mut v) })
+    }
+    let after = std.perf.heap_allocs()
+    // Ensure allocations stay bounded (no quadratic or per-frame runaway growth)
+    assert(after >= before)
+    assert((after - before) < 50000u64)
+}
+
+test "c audio engine init set_target shutdown cycle" {
+    provide { AudioSys } {
+        let rc = AudioSys.init()
+        assert(rc == 0i32)
+        AudioSys.set_target(0.25f32, 0.60f32)
+        AudioSys.set_target(0.85f32, 1.00f32)
+        AudioSys.pause()
+        AudioSys.stop()
+        assert(AudioSys.is_finished() == 0i32)
+        AudioSys.shutdown()
+    }
+}

@@ -1,0 +1,237 @@
+namespace typeflow;
+
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    Timed15
+    Timed30
+    Timed60
+    Words25
+    Words50
+    Document
+}
+
+pub fn mode_label(m: Mode) -> str {
+    match m {
+        .Timed15 => "15s"
+        .Timed30 => "30s"
+        .Timed60 => "60s"
+        .Words25 => "25 words"
+        .Words50 => "50 words"
+        .Document => "document"
+    }
+}
+
+pub fn mode_limit_ms(m: Mode) -> Option<u64> {
+    match m {
+        .Timed15 => .Some(15000u64)
+        .Timed30 => .Some(30000u64)
+        .Timed60 => .Some(60000u64)
+        _ => .None
+    }
+}
+
+pub struct TypingState {
+    pub mode: Mode
+    pub target: str
+    pub typed: Vec<u8>
+    pub total_keystrokes: u64
+    pub correct_keystrokes: u64
+    pub error_count: u64
+    pub started_ms: Option<u64>
+    pub elapsed_ms: u64
+    pub finished: bool
+    pub streak_correct: u64
+    pub last_error_ms: Option<u64>
+}
+
+fn word_bank() -> Vec<str> {
+    [
+        "the", "be", "of", "and", "a", "to", "in", "he", "have", "it",
+        "that", "for", "they", "with", "as", "not", "on", "she", "at", "by",
+        "this", "we", "you", "do", "but", "from", "or", "which", "one", "would",
+        "all", "will", "there", "say", "who", "make", "when", "can", "more", "if",
+        "no", "man", "out", "other", "so", "what", "time", "up", "go", "about",
+        "than", "into", "could", "state", "only", "new", "year", "some", "take", "come",
+        "these", "know", "see", "use", "get", "like", "then", "first", "any", "work",
+        "now", "may", "such", "give", "over", "think", "most", "even", "find", "day",
+        "also", "after", "way", "many", "must", "look", "before", "great", "back", "through",
+        "long", "where", "much", "should", "well", "people", "down", "own", "just", "because",
+        "good", "each", "those", "feel", "seem", "how", "high", "too", "place", "little",
+        "world", "very", "still", "nation", "hand", "old", "life", "tell", "write", "become",
+        "here", "show", "house", "both", "between", "need", "mean", "call", "develop", "under",
+        "last", "right", "move", "thing", "general", "school", "never", "same", "another", "begin",
+        "while", "number", "part", "turn", "real", "leave", "might", "want", "point", "form",
+        "off", "child", "few", "small", "since", "against", "ask", "late", "home", "interest",
+        "large", "person", "end", "open", "public", "follow", "during", "present", "without", "again",
+        "hold", "govern", "around", "possible", "head", "consider", "word", "program", "problem", "however",
+        "lead", "system", "set", "order", "eye", "plan", "run", "keep", "face", "fact",
+        "group", "play", "stand", "increase", "early", "course", "change", "help", "line", "city"
+    ].to_vec()
+}
+
+pub fn generate_words(count: u64, seed: u64) -> str {
+    let bank = word_bank()
+    let n = bank.len()
+    let out = std.bytes.Bytes.new()
+    let state = if seed == 0u64 { 88172645463325252u64 } else { seed }
+    for i in 0u64..count {
+        if i > 0u64 {
+            out.push_byte(' ')
+        }
+        // xorshift64
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        let idx = state % n
+        out.push_str(bank[idx])
+    }
+    out.to_str() ?? "the quick brown fox jumps over the lazy dog"
+}
+
+pub fn TypingState.new(mode: Mode, seed: u64) -> TypingState {
+    let count = match mode {
+        .Timed15 => 60u64
+        .Timed30 => 100u64
+        .Timed60 => 160u64
+        .Words25 => 25u64
+        .Words50 => 50u64
+        .Document => 50u64
+    }
+    TypingState {
+        mode,
+        target: generate_words(count, seed),
+        typed: [],
+        total_keystrokes: 0u64,
+        correct_keystrokes: 0u64,
+        error_count: 0u64,
+        started_ms: .None,
+        elapsed_ms: 0u64,
+        finished: false,
+        streak_correct: 0u64,
+        last_error_ms: .None,
+    }
+}
+
+pub fn TypingState.new_doc(text: str) -> TypingState {
+    TypingState {
+        mode: .Document,
+        target: text.clone(),
+        typed: [],
+        total_keystrokes: 0u64,
+        correct_keystrokes: 0u64,
+        error_count: 0u64,
+        started_ms: .None,
+        elapsed_ms: 0u64,
+        finished: false,
+        streak_correct: 0u64,
+        last_error_ms: .None,
+    }
+}
+
+pub fn TypingState.type_byte(mut s: TypingState, ch: u8, now_ms: u64) -> bool {
+    if s.finished { return true }
+    let target_len = s.target.len()
+    let pos = s.typed.len()
+    if pos >= target_len { return true }
+
+    if s.started_ms is .None {
+        s.started_ms = .Some(now_ms)
+    }
+    if s.started_ms is .Some(start) {
+        s.elapsed_ms = if now_ms >= start { now_ms - start } else { 0u64 }
+    }
+
+    let expected = s.target.byte(pos)
+    let ok = ch == expected
+    s.typed.push(ch)
+    s.total_keystrokes += 1u64
+    if ok {
+        s.correct_keystrokes += 1u64
+        s.streak_correct += 1u64
+    } else {
+        s.error_count += 1u64
+        s.streak_correct = 0u64
+        s.last_error_ms = .Some(now_ms)
+    }
+
+    if s.typed.len() >= target_len {
+        s.finished = true
+    } else if mode_limit_ms(s.mode) is .Some(lim) {
+        if s.elapsed_ms >= lim {
+            s.finished = true
+        }
+    }
+    ok
+}
+
+pub fn TypingState.backspace(mut s: TypingState) {
+    if s.finished { return }
+    if !s.typed.is_empty() {
+        let _ = s.typed.pop() catch { NotFound => 0u8 }
+    }
+}
+
+pub fn TypingState.tick(mut s: TypingState, now_ms: u64) {
+    if s.finished { return }
+    if s.started_ms is .Some(start) {
+        s.elapsed_ms = if now_ms >= start { now_ms - start } else { 0u64 }
+        if mode_limit_ms(s.mode) is .Some(lim) {
+            if s.elapsed_ms >= lim {
+                s.elapsed_ms = lim
+                s.finished = true
+            }
+        }
+    }
+}
+
+pub fn TypingState.wpm(s: TypingState) -> u64 {
+    if s.elapsed_ms < 200u64 { return 0u64 }
+    // Count matching characters currently in typed
+    let matched: u64 = 0u64
+    let n = s.typed.len()
+    let tlen = s.target.len()
+    let lim = if n < tlen { n } else { tlen }
+    for i in 0u64..lim {
+        if s.typed[i] == s.target.byte(i) {
+            matched += 1u64
+        }
+    }
+    // (matched / 5) / (elapsed_ms / 60000) = matched * 12000 / elapsed_ms
+    (matched * 12000u64) / s.elapsed_ms
+}
+
+pub fn TypingState.raw_wpm(s: TypingState) -> u64 {
+    if s.elapsed_ms < 200u64 { return 0u64 }
+    (s.total_keystrokes * 12000u64) / s.elapsed_ms
+}
+
+pub fn TypingState.accuracy(s: TypingState) -> u64 {
+    if s.total_keystrokes == 0u64 { return 100u64 }
+    (s.correct_keystrokes * 100u64) / s.total_keystrokes
+}
+
+pub fn TypingState.should_duck_audio(s: TypingState, now_ms: u64) -> bool {
+    if s.last_error_ms is .Some(err_ms) {
+        let within_window = now_ms >= err_ms && (now_ms - err_ms) < 1500u64
+        within_window && s.streak_correct < 3u64
+    } else {
+        false
+    }
+}
+
+test "typing wpm accuracy and audio ducking" {
+    let s = TypingState.new_doc("abc de")
+    assert(s.type_byte('a', 1000u64))
+    assert(s.type_byte('x', 1100u64) == false)
+    assert(s.should_duck_audio(1200u64))
+    s.backspace()
+    assert(s.type_byte('b', 1300u64))
+    assert(s.type_byte('c', 1400u64))
+    assert(s.type_byte(' ', 1500u64))
+    // 3 correct keystrokes in a row -> audio recovers immediately
+    assert(!s.should_duck_audio(1600u64))
+    assert(s.type_byte('d', 1700u64))
+    assert(s.type_byte('e', 1800u64))
+    assert(s.finished)
+    assert(s.accuracy() == 85u64) // 6 correct out of 7
+}

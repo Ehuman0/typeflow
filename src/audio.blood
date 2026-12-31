@@ -1,0 +1,150 @@
+namespace typeflow;
+
+pub extern service AudioSys {
+    fn init() -> i32 = "tf_audio_init"
+    fn load(path: [u8]) -> i32 = "tf_audio_load"
+    fn play() = "tf_audio_play"
+    fn pause() = "tf_audio_pause"
+    fn stop() = "tf_audio_stop"
+    fn set_target(volume: f32, speed: f32) = "tf_audio_set_target"
+    fn is_finished() -> i32 = "tf_audio_is_finished"
+    fn shutdown() = "tf_audio_shutdown"
+    fn open_file_dialog(filter: [u8], multi: i32, mut out: [u8]) -> i32 = "tf_open_file_dialog"
+}
+
+pub fn pick_files_win(filter: str, multi: bool) -> Vec<str> needs { AudioSys } {
+    let buf: Vec<u8> = Vec.filled(8192u64, 0u8)
+    let n = AudioSys.open_file_dialog(
+        std.bytes.of_str(filter).view_of(),
+        if multi { 1i32 } else { 0i32 },
+        mut buf.items.slice_mut(0u64, 8192u64),
+    )
+    let res: Vec<str> = []
+    if n <= 0i32 { return res }
+    let s = std.text.from_utf8_slice(buf.slice(0u64, n.to_u64()).view_of()) catch { _ => return res }
+    let lines = s.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if !line.is_empty() {
+            res.push(move line)
+        }
+    }
+    res
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TrackKind {
+    Local
+    YouTube
+    Spotify
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Track {
+    pub title: str
+    pub source: str
+    pub local_path: str
+    pub kind: TrackKind
+}
+
+pub enum AudioResolveError {
+    InvalidUrl
+    MissingYtDlp
+    DownloadFailed { msg: str }
+}
+
+pub fn basename_no_ext(path: str) -> str {
+    let norm = path.replace("\\", "/")
+    let parts = norm.split("/")
+    let last = if parts.is_empty() { path.clone() } else { parts[parts.len() - 1u64].clone() }
+    let dots = last.split(".")
+    if dots.len() > 1u64 {
+        let out = std.bytes.Bytes.new()
+        for i in 0u64..(dots.len() - 1u64) {
+            if i > 0u64 { out.push_byte('.') }
+            out.push_str(dots[i])
+        }
+        out.to_str() ?? last
+    } else {
+        last
+    }
+}
+
+@overflow(wrap)
+fn simple_hash_hex(s: str) -> str {
+    let h: u64 = 14695981039346656037u64
+    for i in 0u64..s.len() {
+        h = (h ^ s.byte(i).to_u64()) * 1099511628211u64
+    }
+    std.enc.hex_str(std.bytes.of_str("${h}").view_of())
+}
+
+pub fn fetch_spotify_title(url: str) -> str needs { std.sys.Process } fails { AudioResolveError } {
+    let cmd = std.sys.command("curl.exe")
+    cmd.args.push("-s")
+    cmd.args.push("https://open.spotify.com/oembed?url=${url}")
+    let out = std.sys.Process.run(cmd) catch {
+        _ => fail .DownloadFailed { msg: "curl.exe failed for Spotify URL" }
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(out.stdout).view_of())
+    let title = cur.field("title").as_str() catch {
+        _ => fail .DownloadFailed { msg: "Could not read Spotify track title" }
+    }
+    title
+}
+
+pub fn download_with_ytdlp(query_or_url: str, cache_dir: str, tag: str) -> str needs { std.sys.Process, std.sys.Fs } fails { AudioResolveError } {
+    std.sys.Fs.make_dir_all(cache_dir) catch {
+        _ => fail .DownloadFailed { msg: "Cannot create audio cache folder" }
+    }
+    let dest = std.path.join(cache_dir, "${tag}.m4a")
+    let already = std.sys.Fs.exists(dest) catch { _ => false }
+    if already {
+        return dest
+    }
+
+    let cmd = std.sys.command("yt-dlp")
+    cmd.args.push("-f")
+    cmd.args.push("bestaudio[ext=m4a]/bestaudio")
+    cmd.args.push("--no-playlist")
+    cmd.args.push("-o")
+    cmd.args.push(dest.clone())
+    cmd.args.push(query_or_url.clone())
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail .MissingYtDlp
+        std.sys.Nonzero { .. } => fail .DownloadFailed { msg: "yt-dlp failed to fetch audio" }
+    }
+    let created = std.sys.Fs.exists(dest) catch { _ => false }
+    if !created {
+        fail .DownloadFailed { msg: "Audio file was not created by yt-dlp" }
+    }
+    dest
+}
+
+pub fn resolve_url_track(raw_url: str, cache_dir: str) -> Track needs { std.sys.Process, std.sys.Fs } fails { AudioResolveError } {
+    let url = raw_url.trim()
+    if url.is_empty() { fail .InvalidUrl }
+    let lower = std.text.ascii_lower_str(url)
+    let tag = simple_hash_hex(url)
+
+    if lower.contains("spotify.com/") {
+        let title = fetch_spotify_title(url)?
+        let path = download_with_ytdlp("ytsearch1:${title}", cache_dir, tag)?
+        Track {
+            title,
+            source: url,
+            local_path: path,
+            kind: .Spotify,
+        }
+    } else if lower.contains("youtube.com/") || lower.contains("youtu.be/") {
+        let path = download_with_ytdlp(url, cache_dir, tag)?
+        Track {
+            title: "YouTube (${tag[0..8]})",
+            source: url,
+            local_path: path,
+            kind: .YouTube,
+        }
+    } else {
+        fail .InvalidUrl
+    }
+}

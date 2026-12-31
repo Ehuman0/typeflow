@@ -1,0 +1,194 @@
+namespace typeflow;
+
+pub enum DocError {
+    UnsupportedFormat
+    EmptyDocument
+    ReadFailed { msg: str }
+}
+
+pub fn normalize_for_typing(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let prev_space = true
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        let dec = std.text.decode_char(raw, i)
+        let cp: u32 = dec.c
+        let next_i = i + dec.len
+        if cp == 32u32 || cp == 10u32 || cp == 13u32 || cp == 9u32 {
+            if !prev_space {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else if cp >= 33u32 && cp <= 126u32 {
+            out.push_byte(cp.to_u8())
+            prev_space = false
+        } else if cp == 0x2018u32 || cp == 0x2019u32 {
+            out.push_byte('\'')
+            prev_space = false
+        } else if cp == 0x201Cu32 || cp == 0x201Du32 {
+            out.push_byte('"')
+            prev_space = false
+        } else if cp == 0x2013u32 || cp == 0x2014u32 {
+            out.push_byte('-')
+            prev_space = false
+        } else if cp == 0x2026u32 {
+            out.push_str("...")
+            prev_space = false
+        } else if cp == 0x00A0u32 {
+            if !prev_space {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        }
+        i = next_i
+    }
+    let s = out.to_str() ?? ""
+    s.trim()
+}
+
+pub fn chunk_words(text: str, words_per_chunk: u64) -> Vec<str> {
+    let clean = normalize_for_typing(text)
+    let chunks: Vec<str> = []
+    if clean.is_empty() { return chunks }
+
+    let limit = if words_per_chunk == 0u64 { 70u64 } else { words_per_chunk }
+    let cur = std.bytes.Bytes.new()
+    let count: u64 = 0u64
+
+    let words = clean.split(" ")
+    for i in 0u64..words.len() {
+        let w = words[i]
+        if w.is_empty() { continue }
+        if count > 0u64 {
+            cur.push_byte(' ')
+        }
+        cur.push_str(w)
+        count += 1u64
+        if count >= limit {
+            let chunk = cur.to_str() ?? ""
+            if !chunk.is_empty() {
+                chunks.push(move chunk)
+            }
+            cur.clear()
+            count = 0u64
+        }
+    }
+    if !cur.is_empty() {
+        let chunk = cur.to_str() ?? ""
+        if !chunk.is_empty() {
+            chunks.push(move chunk)
+        }
+    }
+    chunks
+}
+
+pub fn extract_docx_xml_text(doc_xml: [u8]) -> str fails { xml.Error } {
+    let sc = xml.Scanner.new()
+    sc.push(doc_xml)
+    sc.finish()
+
+    let out = std.bytes.Bytes.new()
+    let in_text = false
+    loop {
+        let step = sc.next()?
+        let buf = sc.buffer()
+        match step {
+            .Token { token } => {
+                match token.kind {
+                    .StartTag => {
+                        if token.named(buf, "t") {
+                            in_text = true
+                        }
+                    }
+                    .EndTag => {
+                        if token.named(buf, "t") {
+                            in_text = false
+                        } else if token.named(buf, "p") {
+                            out.push_byte(' ')
+                        }
+                    }
+                    .EmptyTag => {
+                        if token.named(buf, "br") || token.named(buf, "tab") {
+                            out.push_byte(' ')
+                        }
+                    }
+                    .Text => {
+                        if in_text {
+                            xml.decode_into(token.content(buf), mut out)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .NeedMore | .Eof => { break }
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+pub fn load_document_chunks(path: str) -> Vec<str> needs { std.sys.Fs } fails { DocError } {
+    let lower = std.text.ascii_lower_str(path)
+    let raw = if lower.ends_with(".txt") || lower.ends_with(".md") {
+        std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => fail .ReadFailed { msg: "Could not read text file" }
+            std.Malformed { .. } => fail .ReadFailed { msg: "File is not valid UTF-8" }
+        }
+    } else if lower.ends_with(".pdf") {
+        let bytes = std.sys.Fs.read(path) catch {
+            std.sys.IoError { .. } => fail .ReadFailed { msg: "Could not read PDF file" }
+        }
+        let doc = pdf.parse_doc(bytes.view_of()) catch {
+            _ => fail .ReadFailed { msg: "Could not parse PDF" }
+        }
+        let pages = pdf.collect_pages(bytes.view_of(), mut doc) catch {
+            _ => fail .ReadFailed { msg: "Could not read PDF pages" }
+        }
+        let out = std.bytes.Bytes.new()
+        pdf.extract_all_text(bytes.view_of(), mut doc, pages.view_of(), mut out) catch {
+            _ => fail .ReadFailed { msg: "Could not extract PDF text" }
+        }
+        out.to_str() catch {
+            std.Malformed { .. } => fail .ReadFailed { msg: "Extracted PDF text is invalid UTF-8" }
+        }
+    } else if lower.ends_with(".docx") {
+        let bytes = std.sys.Fs.read(path) catch {
+            std.sys.IoError { .. } => fail .ReadFailed { msg: "Could not read DOCX file" }
+        }
+        let arch = zip.Archive.from_bytes(bytes.view_of()) catch {
+            _ => fail .ReadFailed { msg: "Invalid DOCX archive" }
+        }
+        let doc_xml = arch.bytes("word/document.xml", zip.Options {}) catch {
+            _ => fail .ReadFailed { msg: "Missing word/document.xml in DOCX" }
+        }
+        extract_docx_xml_text(doc_xml.view_of()) catch {
+            _ => fail .ReadFailed { msg: "Failed to parse DOCX XML" }
+        }
+    } else {
+        fail .UnsupportedFormat
+    }
+
+    let chunks = chunk_words(raw, 70u64)
+    if chunks.is_empty() {
+        fail .EmptyDocument
+    }
+    chunks
+}
+
+test "normalize smart punctuation and chunk words" {
+    let raw = "  Hello\n\t“world”—this   is\u{00A0}a  test…  "
+    let norm = normalize_for_typing(raw)
+    assert(norm == "Hello \"world\"-this is a test...")
+    let chunks = chunk_words("one two three four five", 2u64)
+    assert(chunks.len() == 3u64)
+    assert(chunks[0] == "one two")
+    assert(chunks[1] == "three four")
+    assert(chunks[2] == "five")
+}
+
+test "extract docx xml text" {
+    let sample = "<w:document><w:body><w:p><w:r><w:t>Hello</w:t></w:r><w:r><w:t xml:space=\"preserve\"> world</w:t></w:r></w:p><w:p><w:r><w:t>Next &amp; line</w:t></w:r></w:p></w:body></w:document>"
+    let txt = extract_docx_xml_text(std.bytes.of_str(sample).view_of()) catch { _ => "" }
+    let norm = normalize_for_typing(txt)
+    assert(norm == "Hello world Next & line")
+}
