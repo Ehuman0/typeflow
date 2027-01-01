@@ -1,6 +1,6 @@
 namespace typeflow;
 
-pub const APP_VERSION: str = "0.1.0"
+pub const APP_VERSION: str = "0.2.0"
 pub const UPDATE_INTERVAL_MS: u64 = 21600000u64 // 6 hours = 4 times per day
 
 @derive(Eq, Show)
@@ -20,7 +20,10 @@ pub enum UpdateError {
 }
 
 fn parse_ver_part(s: str) -> u64 {
-    std.num.parse_u64(s.trim()) catch { _ => 0u64 }
+    std.num.parse_u64(s.trim()) catch {
+        std.Malformed { .. } => 0u64
+        std.Overflow => 0u64
+    }
 }
 
 pub fn clean_ver(v: str) -> str {
@@ -52,17 +55,17 @@ pub fn should_auto_check(last_check_ms: u64, now_ms: u64) -> bool {
 
 pub fn parse_github_release_json(json_bytes: [u8]) -> UpdateInfo fails { UpdateError } {
     let cur = std.json.Cursor.new(json_bytes)
-    let tag = cur.field("tag_name").as_str() catch { _ => fail .InvalidManifest }
-    let notes = cur.str_or("body", "") catch { _ => "" }
+    let tag = cur.field("tag_name").as_str() catch { std.json.Bad { .. } => fail .InvalidManifest }
+    let notes = cur.str_or("body", "") catch { std.json.Bad { .. } => "" }
 
-    let assets = cur.field("assets") catch { _ => fail .NoExeAsset }
+    let assets = cur.field("assets") catch { std.json.Bad { .. } => fail .NoExeAsset }
     let fallback_url = ""
     let exact_url = ""
     loop {
-        let elem_opt = assets.next_elem() catch { _ => break }
+        let elem_opt = assets.next_elem() catch { std.json.Bad { .. } => break }
         if elem_opt is .Some(elem) {
-            let name = std.text.ascii_lower_str(elem.str_or("name", "") catch { _ => "" })
-            let dl = elem.str_or("browser_download_url", "") catch { _ => "" }
+            let name = std.text.ascii_lower_str(elem.str_or("name", "") catch { std.json.Bad { .. } => "" })
+            let dl = elem.str_or("browser_download_url", "") catch { std.json.Bad { .. } => "" }
             if !dl.is_empty() {
                 if name == "typeflow.exe" {
                     exact_url = dl
@@ -86,21 +89,16 @@ pub fn parse_github_release_json(json_bytes: [u8]) -> UpdateInfo fails { UpdateE
     }
 }
 
-pub fn check_github_release(repo: str) -> UpdateInfo needs { std.sys.Process } fails { UpdateError } {
+pub fn check_github_release(repo: str) -> UpdateInfo needs { AudioSys } fails { UpdateError } {
     let r = repo.trim()
     if r.is_empty() || !r.contains("/") { fail .MissingRepo }
     let api_url = "https://api.github.com/repos/${r}/releases/latest"
-    let cmd = std.sys.command("curl.exe")
-    cmd.args.push("-fsSL")
-    cmd.args.push("-H")
-    cmd.args.push("Accept: application/vnd.github+json")
-    cmd.args.push("-H")
-    cmd.args.push("User-Agent: TypeFlow-Updater")
-    cmd.args.push(api_url)
-    let out = std.sys.Process.run(cmd) catch {
-        _ => fail .NetworkFailed { msg: "Could not reach GitHub Releases for ${r}" }
+    let cmd = "curl.exe -fsSL -H \"Accept: application/vnd.github+json\" -H \"User-Agent: TypeFlow-Updater\" \"${api_url}\""
+    let stdout = match move run_cmd_hidden(cmd) {
+        .Ok(s) => move s
+        .Err(_) => fail .NetworkFailed { msg: "Could not reach GitHub Releases for ${r}" }
     }
-    parse_github_release_json(std.bytes.of_str(out.stdout).view_of())?
+    parse_github_release_json(std.bytes.of_str(stdout).view_of())?
 }
 
 pub fn current_exe_path() -> str needs { std.sys.Env } {
@@ -113,24 +111,21 @@ pub fn current_exe_path() -> str needs { std.sys.Env } {
     "typeflow.exe"
 }
 
-pub fn download_update_binary(download_url: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { UpdateError } {
+pub fn download_update_binary(download_url: str) needs { AudioSys, std.sys.Fs, std.sys.Env } fails { UpdateError } {
     let url = download_url.trim()
     if url.is_empty() { fail .NoExeAsset }
 
     let cur_exe = current_exe_path()
     let new_exe = "${cur_exe}.new"
 
-    let cmd = std.sys.command("curl.exe")
-    cmd.args.push("-fsSL")
-    cmd.args.push(url)
-    cmd.args.push("-o")
-    cmd.args.push(new_exe.clone())
-    let _ = std.sys.Process.run(cmd) catch {
-        _ => fail .NetworkFailed { msg: "Failed to download update binary" }
+    let cmd = "curl.exe -fsSL \"${url}\" -o \"${new_exe}\""
+    match move run_cmd_hidden(cmd) {
+        .Ok(_) => {}
+        .Err(_) => fail .NetworkFailed { msg: "Failed to download update binary" }
     }
 
     let bytes = std.sys.Fs.read(new_exe) catch {
-        _ => fail .InvalidBinary
+        std.sys.IoError { .. } => fail .InvalidBinary
     }
     // Verify PE header ("MZ") and minimum plausible size
     if bytes.len() < 65536u64 || bytes[0] != 'M' || bytes[1] != 'Z' {
@@ -138,38 +133,13 @@ pub fn download_update_binary(download_url: str) needs { std.sys.Process, std.sy
     }
 }
 
-pub fn apply_staged_update() needs { std.sys.Process, std.sys.Env } fails { UpdateError } {
+pub fn apply_staged_update() needs { AudioSys, std.sys.Env } fails { UpdateError } {
     let cur_exe = current_exe_path()
     let new_exe = "${cur_exe}.new"
-    let script = "ping -n 2 127.0.0.1 >nul & move /y \"${new_exe}\" \"${cur_exe}\" & start \"\" \"${cur_exe}\""
-    let swap_cmd = std.sys.Command {
-        program: "cmd.exe",
-        args: [],
-        cwd: "",
-        env: .None,
-        stdout: .Null,
-        stderr: .Null,
-        timeout_ns: 0u64,
-        raw_win_args: .Some("/d /s /c \"${script}\""),
-    }
-    let opts = std.sys.SpawnOptions {
-        stdin: .Null,
-        stdout: .Null,
-        stderr: .Null,
-        detached: true,
-        own_group: true,
-        reset_sigpipe: false,
-    }
-    let child = std.sys.spawn_io(swap_cmd, opts) catch {
-        _ => fail .ApplyFailed { msg: "Could not launch updater helper" }
-    }
-    match move std.sys.IoChild.detach(move child) {
-        .Ok(_) => {}
-        .Err(e) => {
-            let std.sys.IoDetachError { child: rem_child, error: _ } = move e
-            std.sys.IoChild.abort(move rem_child)
-            fail .ApplyFailed { msg: "Could not detach updater helper" }
-        }
+    let cmd = "cmd.exe /d /s /c \"ping -n 2 127.0.0.1 >nul & move /y \"${new_exe}\" \"${cur_exe}\" & start \"\" \"${cur_exe}\"\""
+    let rc = AudioSys.spawn_detached_hidden(std.bytes.of_str(cmd).view_of())
+    if rc != 0i32 {
+        fail .ApplyFailed { msg: "Could not launch updater helper" }
     }
 }
 

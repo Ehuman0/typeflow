@@ -12,11 +12,11 @@ pub enum Mode {
 
 pub fn mode_label(m: Mode) -> str {
     match m {
-        .Timed15 => "15s"
-        .Timed30 => "30s"
-        .Timed60 => "60s"
-        .Words25 => "25 words"
-        .Words50 => "50 words"
+        .Timed15 => "time 15"
+        .Timed30 => "time 30"
+        .Timed60 => "time 60"
+        .Words25 => "words 25"
+        .Words50 => "words 50"
         .Document => "document"
     }
 }
@@ -42,6 +42,7 @@ pub struct TypingState {
     pub finished: bool
     pub streak_correct: u64
     pub last_error_ms: Option<u64>
+    pub letter_errors: Vec<u64>
 }
 
 fn word_bank() -> Vec<str> {
@@ -78,7 +79,6 @@ pub fn generate_words(count: u64, seed: u64) -> str {
         if i > 0u64 {
             out.push_byte(' ')
         }
-        // xorshift64
         state = state ^ (state << 13)
         state = state ^ (state >> 7)
         state = state ^ (state << 17)
@@ -88,11 +88,21 @@ pub fn generate_words(count: u64, seed: u64) -> str {
     out.to_str() ?? "the quick brown fox jumps over the lazy dog"
 }
 
+fn letter_slot(ch: u8) -> Option<u64> {
+    if ch >= 'a' && ch <= 'z' {
+        .Some((ch - 'a').to_u64())
+    } else if ch >= 'A' && ch <= 'Z' {
+        .Some((ch - 'A').to_u64())
+    } else {
+        .None
+    }
+}
+
 pub fn TypingState.new(mode: Mode, seed: u64) -> TypingState {
     let count = match mode {
-        .Timed15 => 60u64
-        .Timed30 => 100u64
-        .Timed60 => 160u64
+        .Timed15 => 65u64
+        .Timed30 => 110u64
+        .Timed60 => 180u64
         .Words25 => 25u64
         .Words50 => 50u64
         .Document => 50u64
@@ -109,6 +119,7 @@ pub fn TypingState.new(mode: Mode, seed: u64) -> TypingState {
         finished: false,
         streak_correct: 0u64,
         last_error_ms: .None,
+        letter_errors: Vec.filled(26u64, 0u64),
     }
 }
 
@@ -125,6 +136,7 @@ pub fn TypingState.new_doc(text: str) -> TypingState {
         finished: false,
         streak_correct: 0u64,
         last_error_ms: .None,
+        letter_errors: Vec.filled(26u64, 0u64),
     }
 }
 
@@ -152,6 +164,9 @@ pub fn TypingState.type_byte(mut s: TypingState, ch: u8, now_ms: u64) -> bool {
         s.error_count += 1u64
         s.streak_correct = 0u64
         s.last_error_ms = .Some(now_ms)
+        if letter_slot(expected) is .Some(slot) {
+            s.letter_errors[slot] += 1u64
+        }
     }
 
     if s.typed.len() >= target_len {
@@ -171,6 +186,16 @@ pub fn TypingState.backspace(mut s: TypingState) {
     }
 }
 
+pub fn TypingState.delete_word(mut s: TypingState) {
+    if s.finished { return }
+    while !s.typed.is_empty() && s.typed[s.typed.len() - 1u64] == ' ' {
+        let _ = s.typed.pop() catch { NotFound => 0u8 }
+    }
+    while !s.typed.is_empty() && s.typed[s.typed.len() - 1u64] != ' ' {
+        let _ = s.typed.pop() catch { NotFound => 0u8 }
+    }
+}
+
 pub fn TypingState.tick(mut s: TypingState, now_ms: u64) {
     if s.finished { return }
     if s.started_ms is .Some(start) {
@@ -186,7 +211,6 @@ pub fn TypingState.tick(mut s: TypingState, now_ms: u64) {
 
 pub fn TypingState.wpm(s: TypingState) -> u64 {
     if s.elapsed_ms < 200u64 { return 0u64 }
-    // Count matching characters currently in typed
     let matched: u64 = 0u64
     let n = s.typed.len()
     let tlen = s.target.len()
@@ -196,7 +220,6 @@ pub fn TypingState.wpm(s: TypingState) -> u64 {
             matched += 1u64
         }
     }
-    // (matched / 5) / (elapsed_ms / 60000) = matched * 12000 / elapsed_ms
     (matched * 12000u64) / s.elapsed_ms
 }
 
@@ -219,19 +242,82 @@ pub fn TypingState.should_duck_audio(s: TypingState, now_ms: u64) -> bool {
     }
 }
 
-test "typing wpm accuracy and audio ducking" {
+pub fn TypingState.next_expected(s: TypingState) -> Option<u8> {
+    let pos = s.typed.len()
+    if s.finished || pos >= s.target.len() {
+        .None
+    } else {
+        .Some(s.target.byte(pos))
+    }
+}
+
+pub fn TypingState.words_done(s: TypingState) -> u64 {
+    let pos = s.typed.len()
+    let lim = if pos < s.target.len() { pos } else { s.target.len() }
+    let spaces: u64 = 0u64
+    for i in 0u64..lim {
+        if s.target.byte(i) == ' ' {
+            spaces += 1u64
+        }
+    }
+    if s.finished && lim > 0u64 { spaces + 1u64 } else { spaces }
+}
+
+pub fn TypingState.words_total(s: TypingState) -> u64 {
+    if s.target.is_empty() { return 0u64 }
+    let spaces: u64 = 0u64
+    for i in 0u64..s.target.len() {
+        if s.target.byte(i) == ' ' {
+            spaces += 1u64
+        }
+    }
+    spaces + 1u64
+}
+
+pub fn TypingState.progress(s: TypingState) -> f32 {
+    if mode_limit_ms(s.mode) is .Some(lim) {
+        if lim == 0u64 { return 0.0f32 }
+        let r = s.elapsed_ms.to_f32() / lim.to_f32()
+        if r > 1.0f32 { 1.0f32 } else { r }
+    } else {
+        let tot = s.target.len()
+        if tot == 0u64 { return 0.0f32 }
+        let r = s.typed.len().to_f32() / tot.to_f32()
+        if r > 1.0f32 { 1.0f32 } else { r }
+    }
+}
+
+pub fn TypingState.weak_keys_summary(s: TypingState) -> str {
+    let out = std.bytes.Bytes.new()
+    let any = false
+    for i in 0u64..26u64 {
+        let errs = s.letter_errors[i]
+        if errs > 0u64 {
+            if any { out.push_str("  ·  ") }
+            out.push_byte(('a' + i.to_u8()))
+            out.push_str(" (${errs})")
+            any = true
+        }
+    }
+    if !any { "none — spotless run" } else { out.to_str() ?? "" }
+}
+
+test "typing wpm accuracy delete_word and audio ducking" {
     let s = TypingState.new_doc("abc de")
     assert(s.type_byte('a', 1000u64))
     assert(s.type_byte('x', 1100u64) == false)
+    assert(s.letter_errors[1] == 1u64) // expected 'b'
     assert(s.should_duck_audio(1200u64))
     s.backspace()
     assert(s.type_byte('b', 1300u64))
     assert(s.type_byte('c', 1400u64))
     assert(s.type_byte(' ', 1500u64))
-    // 3 correct keystrokes in a row -> audio recovers immediately
     assert(!s.should_duck_audio(1600u64))
     assert(s.type_byte('d', 1700u64))
+    s.delete_word()
+    assert(s.typed.len() == 4u64) // back to "abc "
+    assert(s.type_byte('d', 1750u64))
     assert(s.type_byte('e', 1800u64))
     assert(s.finished)
-    assert(s.accuracy() == 85u64) // 6 correct out of 7
+    assert(s.accuracy() == 87u64)
 }

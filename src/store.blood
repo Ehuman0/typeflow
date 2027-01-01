@@ -18,16 +18,16 @@ pub struct SavedDoc {
 
 @derive(Copy, Eq, Show, std.Json)
 pub enum ThemeId {
-    MonkeyLavender
-    PeriwinkleDark
-    PeriwinkleLight
+    Spark
+    Dark
+    Light
 }
 
 @derive(std.Json)
 pub struct AppStore {
-    pub theme: ThemeId = .MonkeyLavender
+    pub theme: ThemeId = .Spark
     pub volume: f64 = 0.85
-    pub github_repo: str = ""
+    pub github_repo: str = "Ehuman0/typeflow"
     pub auto_update: bool = false
     pub last_update_check_ms: u64 = 0u64
     pub history: Vec<HistoryEntry> = []

@@ -11,13 +11,12 @@ pub enum Tab {
 
 pub enum Msg {
     SelectTab(Tab)
-    CycleTheme
+    SetTheme(ThemeId)
     SetMode(Mode)
     Restart
-    FocusTyping
-    TypeText(str)
     TypeByte(u8)
     Backspace
+    DeleteWord
     Tick
     UploadDoc
     PracticeDoc(u64)
@@ -38,7 +37,6 @@ pub enum Msg {
     UpdateRepoChanged(str)
     ToggleAutoUpdate
     CheckUpdate
-    AutoCheckUpdate
     ApplyUpdate
     DismissUpdateBanner
 }
@@ -59,6 +57,9 @@ pub struct AppState {
     pub status_msg: str = ""
     pub session_recorded: bool = false
     pub tick_armed: bool = false
+    pub caret_on: bool = true
+    pub last_key_ms: u64 = 0u64
+    pub last_blink_ms: u64 = 0u64
 }
 
 fn now_ms() -> u64 needs { std.sys.Clock } {
@@ -69,7 +70,7 @@ fn now_ms() -> u64 needs { std.sys.Clock } {
 fn format_now_date() -> str needs { std.sys.Clock } {
     let ns = std.time.wall_ns()
     let dt = std.time.local(std.time.Timestamp { ns }) catch {
-        _ => return "today"
+        std.sys.IoError { .. } => return "today"
     }
     std.time.format_date(dt.date)
 }
@@ -86,8 +87,16 @@ fn load_doc_chunk(mut s: AppState, doc_idx: u64, chunk_idx: u64) needs { std.sys
     if doc_idx >= s.store.docs.len() { return }
     let d = s.store.docs[doc_idx]
     let chunks = load_document_chunks(d.path) catch {
-        _ => {
-            s.status_msg = "Failed to load document: ${d.name}"
+        DocError.UnsupportedFormat => {
+            s.status_msg = "Unsupported format: ${d.name}"
+            return
+        }
+        DocError.EmptyDocument => {
+            s.status_msg = "Empty document: ${d.name}"
+            return
+        }
+        DocError.ReadFailed { msg } => {
+            s.status_msg = msg
             return
         }
     }
@@ -96,7 +105,7 @@ fn load_doc_chunk(mut s: AppState, doc_idx: u64, chunk_idx: u64) needs { std.sys
     s.active_doc_chunks = move chunks
     s.store.docs[doc_idx].chunk_idx = idx
     s.store.docs[doc_idx].total_chunks = s.active_doc_chunks.len()
-    s.typing = TypingState.new_doc(s.active_doc_chunks[idx].clone())
+    s.typing = TypingState.new_doc(s.active_doc_chunks[idx])
     s.session_recorded = false
     s.tab = .Type
     s.status_msg = ""
@@ -117,7 +126,7 @@ fn play_track_at(mut s: AppState, idx: u64) needs { AudioSys } {
     s.current_track_idx = .Some(idx)
     s.is_playing = true
     s.audio_ducked = false
-    s.status_msg = "Playing: ${tr.title}"
+    s.status_msg = ""
 }
 
 fn sync_audio_ducking(mut s: AppState, t_ms: u64) needs { AudioSys } {
@@ -160,11 +169,11 @@ fn maybe_record_finish(mut s: AppState) needs { std.sys.Clock, std.sys.Env, std.
 fn arm_tick(mut s: AppState, mut cmds: ui.Cmds<Msg>) {
     if !s.tick_armed {
         s.tick_armed = true
-        cmds.after(std.time.millis(250i64), Msg.Tick)
+        cmds.after(std.time.millis(200i64), Msg.Tick)
     }
 }
 
-fn run_update_check(mut s: AppState, mut cmds: ui.Cmds<Msg>, manual: bool) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+fn run_update_check(mut s: AppState, mut cmds: ui.Cmds<Msg>, manual: bool) needs { AudioSys, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let t_ms = now_ms()
     s.store.last_update_check_ms = t_ms
     save_store(s.store)
@@ -179,7 +188,7 @@ fn run_update_check(mut s: AppState, mut cmds: ui.Cmds<Msg>, manual: bool) needs
             return
         }
         UpdateError.InvalidManifest => {
-            if manual { s.status_msg = "Invalid GitHub release response" }
+            if manual { s.status_msg = "No published GitHub release found yet" }
             return
         }
         UpdateError.NoExeAsset => {
@@ -195,10 +204,10 @@ fn run_update_check(mut s: AppState, mut cmds: ui.Cmds<Msg>, manual: bool) needs
     if is_newer_version(APP_VERSION, info.version) {
         s.update_banner_dismissed = false
         if s.store.auto_update {
-            download_update_binary(info.url.clone()) catch {
+            download_update_binary(info.url) catch {
                 _ => {
                     s.update_info = .Some(move info)
-                    if manual { s.status_msg = "Auto-download failed; you can update manually" }
+                    if manual { s.status_msg = "Auto-download failed; update manually below" }
                     return
                 }
             }
@@ -210,38 +219,44 @@ fn run_update_check(mut s: AppState, mut cmds: ui.Cmds<Msg>, manual: bool) needs
                 apply_staged_update() catch { _ => return }
                 cmds.quit()
             } else {
-                s.status_msg = "Update v${ver} downloaded — will apply after your test (or click Restart)"
+                s.status_msg = "Update v${ver} ready — will apply when test ends"
             }
         } else {
-            s.status_msg = "Update v${info.version} is available!"
+            s.status_msg = ""
             s.update_info = .Some(move info)
         }
     } else {
-        if manual { s.status_msg = "You are on the latest version (v${APP_VERSION})" }
+        if manual { s.status_msg = "Up to date (v${APP_VERSION})" }
         s.update_info = .None
     }
 }
 
-fn handle_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { AudioSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn handle_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { AudioSys, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     match move msg {
         .SelectTab(t) => {
             s.tab = t
-            if t == .Type {
-                cmds.focus(ui.key("typing_area"))
+            s.status_msg = ""
+            cmds.focus(ui.Id.none())
+            if t == .Type && !s.typing.finished {
+                s.caret_on = true
+                s.last_key_ms = now_ms()
+                s.last_blink_ms = s.last_key_ms
+                arm_tick(mut s, mut cmds)
             }
         }
-        .CycleTheme => {
-            s.store.theme = match s.store.theme {
-                .MonkeyLavender => .PeriwinkleDark
-                .PeriwinkleDark => .PeriwinkleLight
-                .PeriwinkleLight => .MonkeyLavender
-            }
+        .SetTheme(tid) => {
+            s.store.theme = tid
             save_store(s.store)
+            if s.tab == .Type { cmds.focus(ui.Id.none()) }
         }
         .SetMode(m) => {
             start_typing_session(mut s, m)
             s.tab = .Type
-            cmds.focus(ui.key("typing_area"))
+            s.caret_on = true
+            s.last_key_ms = now_ms()
+            s.last_blink_ms = s.last_key_ms
+            arm_tick(mut s, mut cmds)
+            cmds.focus(ui.Id.none())
         }
         .Restart => {
             if s.active_doc_idx is .Some(d_idx) {
@@ -253,35 +268,38 @@ fn handle_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Au
                 let m = s.typing.mode
                 start_typing_session(mut s, m)
             }
-            cmds.focus(ui.key("typing_area"))
-        }
-        .FocusTyping => {
-            cmds.focus(ui.key("typing_area"))
-        }
-        .TypeText(txt) => {
-            if s.tab != .Type { return }
-            let t_ms = now_ms()
-            for i in 0u64..txt.len() {
-                let b = txt.byte(i)
-                if b >= 32u8 && b <= 126u8 {
-                    let _ = s.typing.type_byte(b, t_ms)
-                }
-            }
-            sync_audio_ducking(mut s, t_ms)
-            maybe_record_finish(mut s)
+            s.caret_on = true
+            s.last_key_ms = now_ms()
+            s.last_blink_ms = s.last_key_ms
             arm_tick(mut s, mut cmds)
+            cmds.focus(ui.Id.none())
         }
         .TypeByte(b) => {
             if s.tab != .Type { return }
             let t_ms = now_ms()
             let _ = s.typing.type_byte(b, t_ms)
+            s.caret_on = true
+            s.last_key_ms = t_ms
+            s.last_blink_ms = t_ms
             sync_audio_ducking(mut s, t_ms)
             maybe_record_finish(mut s)
             arm_tick(mut s, mut cmds)
         }
         .Backspace => {
             if s.tab != .Type { return }
+            let t_ms = now_ms()
+            s.caret_on = true
+            s.last_key_ms = t_ms
+            s.last_blink_ms = t_ms
             s.typing.backspace()
+        }
+        .DeleteWord => {
+            if s.tab != .Type { return }
+            let t_ms = now_ms()
+            s.caret_on = true
+            s.last_key_ms = t_ms
+            s.last_blink_ms = t_ms
+            s.typing.delete_word()
         }
         .Tick => {
             s.tick_armed = false
@@ -289,6 +307,14 @@ fn handle_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Au
             s.typing.tick(t_ms)
             sync_audio_ducking(mut s, t_ms)
             maybe_record_finish(mut s)
+            if s.tab == .Type && !s.typing.finished {
+                if t_ms >= s.last_key_ms + 450u64 && t_ms >= s.last_blink_ms + 500u64 {
+                    s.caret_on = !s.caret_on
+                    s.last_blink_ms = t_ms
+                }
+            } else {
+                s.caret_on = true
+            }
             if s.is_playing && AudioSys.is_finished() != 0i32 {
                 if s.current_track_idx is .Some(cur) {
                     if !s.store.playlist.is_empty() {
@@ -297,7 +323,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Au
                     }
                 }
             }
-            if (!s.typing.finished && s.typing.started_ms is .Some(_)) || s.is_playing {
+            if (s.tab == .Type && !s.typing.finished) || s.is_playing {
                 arm_tick(mut s, mut cmds)
             }
             if !s.store.github_repo.is_empty() && should_auto_check(s.store.last_update_check_ms, t_ms) {
@@ -334,14 +360,14 @@ fn handle_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Au
                 let new_idx = s.store.docs.len() - 1u64
                 load_doc_chunk(mut s, new_idx, 0u64)
                 save_store(s.store)
-                cmds.focus(ui.key("typing_area"))
+                cmds.focus(ui.Id.none())
             }
         }
         .PracticeDoc(idx) => {
             if idx < s.store.docs.len() {
                 let c_idx = s.store.docs[idx].chunk_idx
                 load_doc_chunk(mut s, idx, c_idx)
-                cmds.focus(ui.key("typing_area"))
+                cmds.focus(ui.Id.none())
             }
         }
         .RemoveDoc(idx) => {
@@ -353,6 +379,11 @@ fn handle_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Au
                     }
                 }
                 s.store.docs = move next
+                if s.active_doc_idx is .Some(a_idx) {
+                    if a_idx == idx {
+                        s.active_doc_idx = .None
+                    }
+                }
                 save_store(s.store)
             }
         }
@@ -362,6 +393,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Au
                     let next_c = s.store.docs[d_idx].chunk_idx - 1u64
                     load_doc_chunk(mut s, d_idx, next_c)
                     save_store(s.store)
+                    cmds.focus(ui.Id.none())
                 }
             }
         }
@@ -373,6 +405,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Au
                     if cur_c + 1u64 < tot {
                         load_doc_chunk(mut s, d_idx, cur_c + 1u64)
                         save_store(s.store)
+                        cmds.focus(ui.Id.none())
                     }
                 }
             }
@@ -410,7 +443,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Au
                     return
                 }
                 AudioResolveError.MissingYtDlp => {
-                    s.status_msg = "Install yt-dlp (winget install yt-dlp) to stream YouTube/Spotify URLs"
+                    s.status_msg = "Install yt-dlp (winget install yt-dlp) for YouTube/Spotify URLs"
                     return
                 }
                 AudioResolveError.DownloadFailed { msg: err_msg } => {
@@ -420,7 +453,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Au
             }
             s.store.playlist.push(move tr)
             s.url_input = ""
-            s.status_msg = "Added URL track to playlist"
+            s.status_msg = "Added track to playlist"
             save_store(s.store)
             if s.current_track_idx is .None && !s.store.playlist.is_empty() {
                 play_track_at(mut s, 0u64)
@@ -503,11 +536,6 @@ fn handle_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Au
         .CheckUpdate => {
             run_update_check(mut s, mut cmds, true)
         }
-        .AutoCheckUpdate => {
-            if !s.store.github_repo.is_empty() {
-                run_update_check(mut s, mut cmds, false)
-            }
-        }
         .ApplyUpdate => {
             if s.update_info is .Some(info) {
                 if !s.update_staged {
@@ -546,32 +574,55 @@ fn handle_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Au
     }
 }
 
-fn btn_style(mut v: ui.View<Msg>, th: Theme, active: bool) -> ui.StyleId {
-    if active {
+// --- Styling Helpers (always using ui.Font.sized / ui.Font.aligned so layout & GPU scale match 1:1) ---
+
+fn nav_tab_style(mut v: ui.View<Msg>, th: Theme, active: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(th.surface),
+        color: .Some(if active { th.accent } else { th.muted }),
+        hover_color: .Some(th.text),
+        pad: ui.Insets.xy(10.0f32, 6.0f32),
+        radius: 6.0f32,
+        font: ui.Font.sized(14.0f32, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }),
+    })
+}
+
+fn subbar_item_style(mut v: ui.View<Msg>, th: Theme, active: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(th.surface_hover),
+        color: .Some(if active { th.accent } else { th.muted }),
+        hover_color: .Some(th.text),
+        pad: ui.Insets.xy(10.0f32, 5.0f32),
+        radius: 6.0f32,
+        font: ui.Font.sized(13.0f32, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MONO }),
+    })
+}
+
+fn action_btn_style(mut v: ui.View<Msg>, th: Theme, primary: bool) -> ui.StyleId {
+    if primary {
         v.style(ui.Style {
             bg: .Some(th.accent),
-            hover_bg: .Some(th.accent),
+            hover_bg: .Some(ui.Color.mix_srgb(th.accent, th.text, 0.14f32)),
             color: .Some(th.on_accent),
-            pad: ui.Insets.xy(12.0f32, 6.0f32),
-            radius: 6.0f32,
-            font: ui.Font { size_pt: 13.0f32, face: ui.FACE_SEMIBOLD, explicit_face: true },
+            pad: ui.Insets.xy(14.0f32, 8.0f32),
+            radius: 8.0f32,
+            font: ui.Font.sized(13.0f32, ui.FACE_SEMIBOLD),
         })
     } else {
         v.style(ui.Style {
             bg: .Some(th.surface),
             hover_bg: .Some(th.surface_hover),
             color: .Some(th.text),
-            pad: ui.Insets.xy(12.0f32, 6.0f32),
-            radius: 6.0f32,
-            border_w: 1.0f32,
-            border: .Some(th.border),
-            font: ui.Font { size_pt: 13.0f32, face: ui.FACE_REGULAR, explicit_face: true },
+            pad: ui.Insets.xy(12.0f32, 7.0f32),
+            radius: 8.0f32,
+            font: ui.Font.sized(13.0f32, ui.FACE_MEDIUM),
         })
     }
 }
 
 fn split_lines_with_offsets(target: str, max_cols: u64) -> Vec<(u64, u64)> {
-    // Returns (start_byte, end_byte) ranges per visual line, wrapping at spaces
     let lines: Vec<(u64, u64)> = []
     let n = target.len()
     let line_start: u64 = 0u64
@@ -603,180 +654,381 @@ fn split_lines_with_offsets(target: str, max_cols: u64) -> Vec<(u64, u64)> {
     lines
 }
 
-fn draw_typing_tab(s: AppState, th: Theme, mut v: ui.View<Msg>) {
-    let st_muted = v.style(ui.Style { color: .Some(th.muted), font: ui.Font { size_pt: 13.0f32 } })
-    let st_accent = v.style(ui.Style { color: .Some(th.accent), font: ui.Font { size_pt: 22.0f32, face: ui.FACE_BOLD, explicit_face: true } })
-    let st_card = v.style(ui.Style {
+// Root-level global keyboard bindings on the Type tab so typing works immediately on launch
+// without clicking anything, and never gets trapped on a focused toolbar button.
+fn bind_typing_keys(s: AppState, mut v: ui.View<Msg>) {
+    if s.tab != .Type { return }
+    let plain = ui.Mods {}
+    let shifted = ui.Mods { shift: true }
+    if s.typing.finished {
+        v.key(.Tab, plain, Msg.Restart)
+        v.key(.Enter, plain, Msg.Restart)
+        v.key(.Escape, plain, Msg.Restart)
+        if s.active_doc_idx is .Some(_) {
+            v.key(.Right, plain, Msg.DocChunkNext)
+        }
+        return
+    }
+    v.key(.Space, plain, Msg.TypeByte(' '))
+    v.key(.Space, shifted, Msg.TypeByte(' '))
+    v.key(.Backspace, plain, Msg.Backspace)
+    v.key(.Backspace, ui.Mods { cmd: true }, Msg.DeleteWord)
+    v.key(.Backspace, ui.Mods { ctrl: true }, Msg.DeleteWord)
+    v.key(.Backspace, ui.Mods { opt: true }, Msg.DeleteWord)
+    v.key(.Tab, plain, Msg.Restart)
+    v.key(.Escape, plain, Msg.Restart)
+    for code in 33u8..=126u8 {
+        let k = ui.KeyIn.Char { ch: code.to_u32() }
+        v.key(k, plain, Msg.TypeByte(code))
+        v.key(k, shifted, Msg.TypeByte(code))
+    }
+}
+
+fn draw_keybr_keymap(s: AppState, th: Theme, mut v: ui.View<Msg>) {
+    let expected_lower: u8 = if s.typing.next_expected() is .Some(eb) {
+        if eb >= 'A' && eb <= 'Z' { eb + 32u8 } else { eb }
+    } else {
+        0u8
+    }
+
+    let key_font = ui.Font.aligned(12.0f32, ui.FACE_MONO, .Center)
+    let key_font_bold = ui.Font.aligned(12.0f32, ui.FACE_SEMIBOLD, .Center)
+    let st_key_idle = v.style(ui.Style {
         bg: .Some(th.surface),
         border_w: 1.0f32,
         border: .Some(th.border),
+        radius: 6.0f32,
+    })
+    let st_key_next = v.style(ui.Style {
+        bg: .Some(ui.Color.with_alpha(th.accent, 0.20f32)),
+        border_w: 1.5f32,
+        border: .Some(th.accent),
+        radius: 6.0f32,
+    })
+    let st_key_err = v.style(ui.Style {
+        bg: .Some(ui.Color.with_alpha(th.error, 0.18f32)),
+        border_w: 1.0f32,
+        border: .Some(ui.Color.with_alpha(th.error, 0.55f32)),
+        radius: 6.0f32,
+    })
+    let st_txt_idle = v.style(ui.Style { color: .Some(th.muted), font: key_font })
+    let st_txt_next = v.style(ui.Style { color: .Some(th.accent), font: key_font_bold })
+    let st_txt_err = v.style(ui.Style { color: .Some(th.error), font: key_font })
+
+    let rows: Vec<str> = ["qwertyuiop", "asdfghjkl", "zxcvbnm"].to_vec()
+    v.col("keybr_map", ui.Box { gap: 5.0f32, align: .Center }) { mut v =>
+        for ri in 0u64..rows.len() {
+            let rstr = rows[ri]
+            v.row_ix(ri, ui.Box { w: .Hug, gap: 5.0f32, align: .Center }) { mut v =>
+                for ki in 0u64..rstr.len() {
+                    let kb = rstr.byte(ki)
+                    let label = rstr[ki..(ki + 1u64)]
+                    let slot = (kb - 'a').to_u64()
+                    let is_next = kb == expected_lower
+                    let is_err = !is_next && slot < s.typing.letter_errors.len() && s.typing.letter_errors[slot] > 0u64
+                    let box_st = if is_next { st_key_next } else if is_err { st_key_err } else { st_key_idle }
+                    let txt_st = if is_next { st_txt_next } else if is_err { st_txt_err } else { st_txt_idle }
+                    v.col_ix(ki, ui.Box { w: .Fixed { pt: 32.0f32 }, h: .Fixed { pt: 30.0f32 }, style: box_st, align: .Center, justify: .Center }) { mut v =>
+                        v.text("kl", label, txt_st)
+                    }
+                }
+            }
+        }
+        let sp_next = expected_lower == ' '
+        v.col("space_cap", ui.Box { w: .Fixed { pt: 190.0f32 }, h: .Fixed { pt: 26.0f32 }, style: if sp_next { st_key_next } else { st_key_idle }, align: .Center, justify: .Center }) { mut v =>
+            v.text("sp_lbl", "space", if sp_next { st_txt_next } else { st_txt_idle })
+        }
+    }
+}
+
+fn draw_typing_tab(s: AppState, th: Theme, mut v: ui.View<Msg>) {
+    let st_pill = v.style(ui.Style {
+        bg: .Some(th.surface),
         radius: 10.0f32,
-        pad: ui.Insets.all(20.0f32),
+        pad: ui.Insets.xy(12.0f32, 5.0f32),
+    })
+    let st_div = v.style(ui.Style {
+        bg: .Some(th.border),
+        radius: 1.0f32,
+    })
+    let st_group_lbl = v.style(ui.Style {
+        color: .Some(th.muted),
+        font: ui.Font.sized(12.0f32, ui.FACE_MONO),
+    })
+    let st_counter = v.style(ui.Style {
+        color: .Some(th.accent),
+        font: ui.Font.sized(28.0f32, ui.FACE_TABULAR_MONO),
+    })
+    let st_live_sub = v.style(ui.Style {
+        color: .Some(th.muted),
+        font: ui.Font.sized(14.0f32, ui.FACE_TABULAR_MONO),
+    })
+    let st_hint_pill = v.style(ui.Style {
+        bg: .Some(th.surface),
+        border_w: 1.0f32,
+        border: .Some(th.border),
+        pad: ui.Insets.xy(7.0f32, 2.0f32),
+        radius: 4.0f32,
+    })
+    let st_hint_key = v.style(ui.Style {
+        color: .Some(th.text),
+        font: ui.Font.sized(11.0f32, ui.FACE_MONO),
+    })
+    let st_hint_txt = v.style(ui.Style {
+        color: .Some(th.muted),
+        font: ui.Font.sized(12.0f32, ui.FACE_REGULAR),
     })
 
-    // Mode bar
-    v.row("mode_bar", ui.Box { gap: 8.0f32, align: .Center, justify: .SpaceBetween }) { mut v =>
-        v.row("modes_left", ui.Box { w: .Hug, gap: 6.0f32 }) { mut v =>
-            let is_doc = s.active_doc_idx is .Some(_)
-            v.button_styled("m15", "15s", btn_style(mut v, th, !is_doc && s.typing.mode == .Timed15), Msg.SetMode(.Timed15))
-            v.button_styled("m30", "30s", btn_style(mut v, th, !is_doc && s.typing.mode == .Timed30), Msg.SetMode(.Timed30))
-            v.button_styled("m60", "60s", btn_style(mut v, th, !is_doc && s.typing.mode == .Timed60), Msg.SetMode(.Timed60))
-            v.button_styled("mw25", "25 words", btn_style(mut v, th, !is_doc && s.typing.mode == .Words25), Msg.SetMode(.Words25))
-            v.button_styled("mw50", "50 words", btn_style(mut v, th, !is_doc && s.typing.mode == .Words50), Msg.SetMode(.Words50))
-        }
-        v.button_styled("restart_btn", "Restart (Tab)", btn_style(mut v, th, false), Msg.Restart)
-    }
+    // 1. Monkeytype centered floating sub-bar pill
+    v.row("subbar_wrap", ui.Box { justify: .Center, align: .Center }) { mut v =>
+        let is_doc = s.active_doc_idx is .Some(_)
+        v.row("subbar_pill", ui.Box { w: .Hug, style: st_pill, gap: 6.0f32, align: .Center }) { mut v =>
+            v.text("lbl_time", "time", st_group_lbl)
+            v.button_styled("m15", "15", subbar_item_style(mut v, th, !is_doc && s.typing.mode == .Timed15), Msg.SetMode(.Timed15))
+            v.button_styled("m30", "30", subbar_item_style(mut v, th, !is_doc && s.typing.mode == .Timed30), Msg.SetMode(.Timed30))
+            v.button_styled("m60", "60", subbar_item_style(mut v, th, !is_doc && s.typing.mode == .Timed60), Msg.SetMode(.Timed60))
 
-    // Active document banner if in Document mode
-    if s.active_doc_idx is .Some(d_idx) {
-        if d_idx < s.store.docs.len() {
-            let d = s.store.docs[d_idx]
-            v.row("doc_bar", ui.Box { gap: 8.0f32, align: .Center, justify: .SpaceBetween }) { mut v =>
-                v.text("doc_info", "Document: ${d.name} — Passage ${d.chunk_idx + 1u64} / ${d.total_chunks}", st_muted)
-                v.row("doc_nav", ui.Box { w: .Hug, gap: 6.0f32 }) { mut v =>
-                    v.button_styled("doc_prev", "Prev Passage", btn_style(mut v, th, false), Msg.DocChunkPrev)
-                    v.button_styled("doc_next", "Next Passage", btn_style(mut v, th, false), Msg.DocChunkNext)
+            v.rect("div1", ui.Box { w: .Fixed { pt: 2.0f32 }, h: .Fixed { pt: 14.0f32 }, style: st_div })
+
+            v.text("lbl_words", "words", st_group_lbl)
+            v.button_styled("mw25", "25", subbar_item_style(mut v, th, !is_doc && s.typing.mode == .Words25), Msg.SetMode(.Words25))
+            v.button_styled("mw50", "50", subbar_item_style(mut v, th, !is_doc && s.typing.mode == .Words50), Msg.SetMode(.Words50))
+
+            if s.active_doc_idx is .Some(d_idx) {
+                if d_idx < s.store.docs.len() {
+                    let d = s.store.docs[d_idx]
+                    v.rect("div2", ui.Box { w: .Fixed { pt: 2.0f32 }, h: .Fixed { pt: 14.0f32 }, style: st_div })
+                    v.button_styled("doc_prev", "‹", subbar_item_style(mut v, th, false), Msg.DocChunkPrev)
+                    v.text("doc_tag", "${d.name} ${d.chunk_idx + 1u64}/${d.total_chunks}", subbar_item_style(mut v, th, true))
+                    v.button_styled("doc_next", "›", subbar_item_style(mut v, th, false), Msg.DocChunkNext)
                 }
             }
         }
     }
 
-    // Live metrics + Audio status
-    v.row("metrics_bar", ui.Box { gap: 24.0f32, align: .Center, justify: .SpaceBetween }) { mut v =>
-        v.row("metrics_nums", ui.Box { w: .Hug, gap: 24.0f32, align: .Center }) { mut v =>
-            v.text("wpm_val", "${s.typing.wpm()} WPM", st_accent)
-            v.text("acc_val", "${s.typing.accuracy()}% ACC", st_accent)
-            let secs = s.typing.elapsed_ms / 1000u64
-            let time_label = if mode_limit_ms(s.typing.mode) is .Some(lim) {
-                let rem = if lim > s.typing.elapsed_ms { (lim - s.typing.elapsed_ms) / 1000u64 } else { 0u64 }
-                "${rem}s left"
-            } else {
-                "${secs}s"
-            }
-            v.text("time_val", time_label, st_muted)
-        }
-        let audio_label = if !s.is_playing {
-            "Audio: Paused"
-        } else if s.audio_ducked {
-            "Audio: 0.6x speed / 25% vol (typo)"
-        } else {
-            "Audio: 1.0x speed / ${(s.store.volume * 100.0).to_u64()}% vol"
-        }
-        v.text("audio_badge", audio_label, st_muted)
-    }
+    v.spacer("top_flex", .Fill, .Fill)
 
-    // Typing canvas or finished results
+    // 2. Centered Monkeytype Stage (open canvas, no boxy border!)
     if s.typing.finished {
-        v.col("results_card", ui.Box { style: st_card, gap: 12.0f32 }) { mut v =>
-            v.text("res_title", "Session Complete", st_accent)
-            v.row("res_row", ui.Box { gap: 32.0f32 }) { mut v =>
-                v.text("res_wpm", "WPM: ${s.typing.wpm()}", st_accent)
-                v.text("res_raw", "Raw: ${s.typing.raw_wpm()}", st_muted)
-                v.text("res_acc", "Accuracy: ${s.typing.accuracy()}%", st_accent)
-                v.text("res_err", "Errors: ${s.typing.error_count}", st_muted)
-            }
-            v.row("res_actions", ui.Box { w: .Hug, gap: 8.0f32 }) { mut v =>
-                v.button_styled("res_restart", "Type Again", btn_style(mut v, th, true), Msg.Restart)
-                if s.active_doc_idx is .Some(_) {
-                    v.button_styled("res_next_p", "Next Passage", btn_style(mut v, th, false), Msg.DocChunkNext)
+        let st_hero_lbl = v.style(ui.Style { color: .Some(th.muted), font: ui.Font.sized(16.0f32, ui.FACE_MONO) })
+        let st_hero_num = v.style(ui.Style { color: .Some(th.accent), font: ui.Font.sized(56.0f32, ui.FACE_BOLD) })
+        let st_stat_val = v.style(ui.Style { color: .Some(th.text), font: ui.Font.sized(24.0f32, ui.FACE_TABULAR_MONO) })
+        let st_res_card = v.style(ui.Style {
+            bg: .Some(th.surface),
+            radius: 12.0f32,
+            pad: ui.Insets.xy(32.0f32, 28.0f32),
+        })
+
+        v.row("res_center", ui.Box { justify: .Center }) { mut v =>
+            v.col("results_stage", ui.Box { max_w: 840.0f32, style: st_res_card, gap: 24.0f32 }) { mut v =>
+                v.row("hero_row", ui.Box { gap: 48.0f32, align: .End, justify: .SpaceBetween }) { mut v =>
+                    v.row("hero_left", ui.Box { w: .Hug, gap: 40.0f32 }) { mut v =>
+                        v.col("h_wpm", ui.Box { w: .Hug, gap: 2.0f32 }) { mut v =>
+                            v.text("h_wpm_l", "wpm", st_hero_lbl)
+                            v.text("h_wpm_v", "${s.typing.wpm()}", st_hero_num)
+                        }
+                        v.col("h_acc", ui.Box { w: .Hug, gap: 2.0f32 }) { mut v =>
+                            v.text("h_acc_l", "acc", st_hero_lbl)
+                            v.text("h_acc_v", "${s.typing.accuracy()}%", st_hero_num)
+                        }
+                    }
+                    v.row("sec_stats", ui.Box { w: .Hug, gap: 32.0f32 }) { mut v =>
+                        v.col("s_raw", ui.Box { w: .Hug, gap: 4.0f32 }) { mut v =>
+                            v.text("s_raw_l", "raw", st_group_lbl)
+                            v.text("s_raw_v", "${s.typing.raw_wpm()}", st_stat_val)
+                        }
+                        v.col("s_chr", ui.Box { w: .Hug, gap: 4.0f32 }) { mut v =>
+                            v.text("s_chr_l", "characters", st_group_lbl)
+                            v.text("s_chr_v", "${s.typing.correct_keystrokes}/${s.typing.error_count}", st_stat_val)
+                        }
+                        v.col("s_time", ui.Box { w: .Hug, gap: 4.0f32 }) { mut v =>
+                            v.text("s_time_l", "time", st_group_lbl)
+                            v.text("s_time_v", "${s.typing.elapsed_ms / 1000u64}s", st_stat_val)
+                        }
+                    }
+                }
+
+                v.row("weak_row", ui.Box { justify: .SpaceBetween, align: .Center }) { mut v =>
+                    v.text("weak_keys", "missed keys: ${s.typing.weak_keys_summary()}", st_hint_txt)
+                    v.row("res_btns", ui.Box { w: .Hug, gap: 10.0f32 }) { mut v =>
+                        v.button_styled("res_again", "next test (tab)", action_btn_style(mut v, th, true), Msg.Restart)
+                        if s.active_doc_idx is .Some(_) {
+                            v.button_styled("res_next_p", "next passage (→)", action_btn_style(mut v, th, false), Msg.DocChunkNext)
+                        }
+                    }
                 }
             }
         }
     } else {
-        let st_ok = v.style(ui.Style { color: .Some(th.text), font: ui.Font { size_pt: 20.0f32, face: ui.FACE_MONO, explicit_face: true } })
-        let st_err = v.style(ui.Style { color: .Some(th.error), bg: .Some(ui.Color.with_alpha(th.error, 0.18f32)), font: ui.Font { size_pt: 20.0f32, face: ui.FACE_MONO, explicit_face: true } })
-        let st_untyped = v.style(ui.Style { color: .Some(th.muted), font: ui.Font { size_pt: 20.0f32, face: ui.FACE_MONO, explicit_face: true } })
-        let st_caret = v.style(ui.Style {
-            color: .Some(th.on_accent),
+        let mono_font = ui.Font.sized(24.0f32, ui.FACE_MONO)
+        let measured = v.measure_text("M", mono_font)
+        let glyph_w = if measured > 4.0f32 { measured } else { 14.5f32 }
+        let slot_w = glyph_w + 2.5f32
+        let max_cols: u64 = 50u64
+        let stage_w = slot_w * max_cols.to_f32()
+
+        let st_ok = v.style(ui.Style { color: .Some(th.text), font: mono_font })
+        let st_untyped = v.style(ui.Style { color: .Some(th.muted), font: mono_font })
+        let st_err = v.style(ui.Style {
+            color: .Some(th.error),
+            font: mono_font,
+        })
+        let st_beam = v.style(ui.Style {
             bg: .Some(th.accent),
-            radius: 3.0f32,
-            font: ui.Font { size_pt: 20.0f32, face: ui.FACE_MONO, explicit_face: true },
+            radius: 1.0f32,
+        })
+        let st_prog_track = v.style(ui.Style {
+            bg: .Some(th.surface),
+            radius: 2.0f32,
+        })
+        let st_prog_fill = v.style(ui.Style {
+            bg: .Some(th.accent),
+            radius: 2.0f32,
         })
 
-        v.col("typing_area", ui.Box { style: st_card, gap: 8.0f32 }) { mut v =>
-            let lines = split_lines_with_offsets(s.typing.target, 56u64)
-            let cursor = s.typing.typed.len()
-            // Find active line index to show a 4-line scrolling window
-            let active_line: u64 = 0u64
-            for li in 0u64..lines.len() {
-                let (_, e) = lines[li]
-                if cursor < e {
-                    active_line = li
-                    break
+        v.row("stage_center", ui.Box { justify: .Center }) { mut v =>
+            v.col("typing_stage", ui.Box { w: .Fixed { pt: stage_w }, gap: 14.0f32 }) { mut v =>
+                // Live HUD counter + live WPM/ACC
+                v.row("hud_row", ui.Box { justify: .SpaceBetween, align: .Baseline }) { mut v =>
+                    let primary_hud = if mode_limit_ms(s.typing.mode) is .Some(lim) {
+                        let rem = if lim > s.typing.elapsed_ms { (lim - s.typing.elapsed_ms + 999u64) / 1000u64 } else { 0u64 }
+                        "${rem}"
+                    } else {
+                        "${s.typing.words_done()}/${s.typing.words_total()}"
+                    }
+                    v.text("hud_main", primary_hud, st_counter)
+                    if s.typing.started_ms is .Some(_) {
+                        v.text("hud_live", "${s.typing.wpm()} wpm  ·  ${s.typing.accuracy()}% acc", st_live_sub)
+                    } else {
+                        v.text("hud_ready", "start typing anywhere...", st_live_sub)
+                    }
                 }
-                active_line = li
-            }
-            let start_line = if active_line > 0u64 { active_line - 1u64 } else { 0u64 }
-            let end_line = if start_line + 4u64 < lines.len() { start_line + 4u64 } else { lines.len() }
 
-            for li in start_line..end_line {
-                let (ls, le) = lines[li]
-                v.row_ix(li, ui.Box { gap: 0.0f32 }) { mut v =>
-                    for ci in ls..le {
-                        let ch_s = s.typing.target[ci..(ci + 1u64)]
-                        let ch_st = if ci < cursor {
-                            if s.typing.typed[ci] == s.typing.target.byte(ci) { st_ok } else { st_err }
-                        } else if ci == cursor {
-                            st_caret
-                        } else {
-                            st_untyped
+                // Thin accent progress bar
+                let prog_w = stage_w * s.typing.progress()
+                v.stack("prog_bar", ui.Box { w: .Fixed { pt: stage_w }, h: .Fixed { pt: 3.0f32 }, style: st_prog_track }) { mut v =>
+                    if prog_w > 1.0f32 {
+                        v.rect("prog_fill", ui.Box { w: .Fixed { pt: prog_w }, h: .Fixed { pt: 3.0f32 }, style: st_prog_fill })
+                    }
+                }
+
+                // 3-line fixed-cell monospace word stage with blinking vertical cursor before the letter
+                v.col("words_lines", ui.Box { gap: 4.0f32 }) { mut v =>
+                    let lines = split_lines_with_offsets(s.typing.target, max_cols)
+                    let cursor = s.typing.typed.len()
+                    let active_line: u64 = 0u64
+                    for li in 0u64..lines.len() {
+                        let (_, e) = lines[li]
+                        if cursor < e {
+                            active_line = li
+                            break
                         }
-                        v.text("c_${ci}", ch_s, ch_st)
+                        active_line = li
+                    }
+                    let start_line = if active_line > 0u64 { active_line - 1u64 } else { 0u64 }
+                    let end_line = if start_line + 3u64 < lines.len() { start_line + 3u64 } else { lines.len() }
+
+                    for li in start_line..end_line {
+                        let (ls, le) = lines[li]
+                        v.row_ix(li, ui.Box { h: .Fixed { pt: 38.0f32 }, gap: 0.0f32, align: .Center }) { mut v =>
+                            for ci in ls..le {
+                                let raw_ch = s.typing.target[ci..(ci + 1u64)]
+                                if ci == cursor {
+                                    v.stack_ix(ci, ui.Box { w: .Fixed { pt: slot_w }, h: .Fixed { pt: 34.0f32 }, align: .Start }) { mut v =>
+                                        v.col("ac_pad", ui.Box { w: .Fixed { pt: slot_w }, h: .Fixed { pt: 34.0f32 }, justify: .Center, pad: ui.Insets { left: 2.5f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 } }) { mut v =>
+                                            v.text_box("ac", raw_ch, .Fixed { pt: glyph_w }, .Hug, st_untyped)
+                                        }
+                                        if s.caret_on {
+                                            v.col("beam_pad", ui.Box { w: .Fixed { pt: 2.0f32 }, h: .Fixed { pt: 34.0f32 }, justify: .Center }) { mut v =>
+                                                v.rect("beam", ui.Box { w: .Fixed { pt: 2.0f32 }, h: .Fixed { pt: 25.0f32 }, style: st_beam })
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    let ch_st = if ci < cursor {
+                                        if s.typing.typed[ci] == s.typing.target.byte(ci) { st_ok } else { st_err }
+                                    } else {
+                                        st_untyped
+                                    }
+                                    let disp = if ci < cursor && s.typing.typed[ci] != s.typing.target.byte(ci) && raw_ch == " " {
+                                        "·"
+                                    } else {
+                                        raw_ch
+                                    }
+                                    v.col_ix(ci, ui.Box { w: .Fixed { pt: slot_w }, h: .Fixed { pt: 34.0f32 }, justify: .Center, pad: ui.Insets { left: 2.5f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 } }) { mut v =>
+                                        v.text_box("c", disp, .Fixed { pt: glyph_w }, .Hug, ch_st)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
-            v.text("hint_type", "Click here and start typing — Tab to restart", st_muted)
         }
-        v.on_input { move ev =>
-            match ev.kind {
-                .Down { .. } => .Send(Msg.FocusTyping)
-                .Key { key, .. } => {
-                    match key {
-                        .Space => .Send(Msg.TypeByte(' '))
-                        .Backspace => .Send(Msg.Backspace)
-                        .Tab => .Send(Msg.Restart)
-                        _ => .Pass
-                    }
-                }
-                .Text { text } => .Send(Msg.TypeText(move text))
-                _ => .Pass
-            }
+    }
+
+    v.spacer("mid_flex", .Fill, .Fill)
+
+    // 3. Keybr live QWERTY keycap visualizer + Monkeytype shortcut footer
+    if !s.typing.finished {
+        draw_keybr_keymap(s, th, mut v)
+    }
+
+    v.row("footer_hints", ui.Box { justify: .Center, gap: 18.0f32, align: .Center }) { mut v =>
+        v.row("fh1", ui.Box { w: .Hug, gap: 6.0f32, align: .Center }) { mut v =>
+            v.col("fp1", ui.Box { w: .Hug, style: st_hint_pill }) { mut v => v.text("fk1", "tab", st_hint_key) }
+            v.text("ft1", "restart test", st_hint_txt)
+        }
+        v.row("fh2", ui.Box { w: .Hug, gap: 6.0f32, align: .Center }) { mut v =>
+            v.col("fp2", ui.Box { w: .Hug, style: st_hint_pill }) { mut v => v.text("fk2", "ctrl + backspace", st_hint_key) }
+            v.text("ft2", "delete word", st_hint_txt)
+        }
+        v.row("fh3", ui.Box { w: .Hug, gap: 6.0f32, align: .Center }) { mut v =>
+            v.col("fp3", ui.Box { w: .Hug, style: st_hint_pill }) { mut v => v.text("fk3", "esc", st_hint_key) }
+            v.text("ft3", "reset", st_hint_txt)
         }
     }
 }
 
 fn draw_docs_tab(s: AppState, th: Theme, mut v: ui.View<Msg>) {
-    let st_title = v.style(ui.Style { color: .Some(th.text), font: ui.Font { size_pt: 15.0f32, face: ui.FACE_SEMIBOLD, explicit_face: true } })
-    let st_muted = v.style(ui.Style { color: .Some(th.muted), font: ui.Font { size_pt: 13.0f32 } })
+    let st_h = v.style(ui.Style { color: .Some(th.text), font: ui.Font.sized(18.0f32, ui.FACE_SEMIBOLD) })
+    let st_title = v.style(ui.Style { color: .Some(th.text), font: ui.Font.sized(14.0f32, ui.FACE_SEMIBOLD) })
+    let st_muted = v.style(ui.Style { color: .Some(th.muted), font: ui.Font.sized(13.0f32, ui.FACE_REGULAR) })
     let st_card = v.style(ui.Style {
         bg: .Some(th.surface),
-        border_w: 1.0f32,
-        border: .Some(th.border),
-        radius: 8.0f32,
-        pad: ui.Insets.all(14.0f32),
+        radius: 10.0f32,
+        pad: ui.Insets.xy(18.0f32, 14.0f32),
     })
 
-    v.row("docs_hdr", ui.Box { justify: .SpaceBetween, align: .Center }) { mut v =>
-        v.text("docs_h", "Uploaded Documents (.pdf, .txt, .md, .docx)", st_title)
-        v.button_styled("upload_doc", "Upload Document", btn_style(mut v, th, true), Msg.UploadDoc)
-    }
+    v.row("docs_center", ui.Box { h: .Fill, justify: .Center }) { mut v =>
+        v.col("docs_wrap", ui.Box { max_w: 840.0f32, h: .Fill, gap: 14.0f32 }) { mut v =>
+            v.row("docs_hdr", ui.Box { justify: .SpaceBetween, align: .Center }) { mut v =>
+                v.col("docs_titles", ui.Box { w: .Hug, gap: 2.0f32 }) { mut v =>
+                    v.text("docs_h", "document practice", st_h)
+                    v.text("docs_sub", "upload .pdf, .docx, .txt, or .md — split into ~70-word passages with saved bookmarks", st_muted)
+                }
+                v.button_styled("upload_doc", "+ upload document", action_btn_style(mut v, th, true), Msg.UploadDoc)
+            }
 
-    if s.store.docs.is_empty() {
-        v.col("docs_empty", ui.Box { style: st_card }) { mut v =>
-            v.text("docs_empty_t", "No documents uploaded yet. Click 'Upload Document' to practice typing from a PDF, Word doc, or text file.", st_muted)
-        }
-    } else {
-        v.scroll("docs_list", ui.Box { h: .Fill, gap: 8.0f32 }) { mut v =>
-            for i in 0u64..s.store.docs.len() {
-                let d = s.store.docs[i]
-                v.row_ix(i, ui.Box { style: st_card, justify: .SpaceBetween, align: .Center }) { mut v =>
-                    v.col("doc_meta_${i}", ui.Box { w: .Hug, gap: 2.0f32 }) { mut v =>
-                        v.text("dn_${i}", d.name, st_title)
-                        v.text("dp_${i}", "Passage ${d.chunk_idx + 1u64} of ${d.total_chunks}", st_muted)
-                    }
-                    v.row("doc_btns_${i}", ui.Box { w: .Hug, gap: 6.0f32 }) { mut v =>
-                        v.button_styled("prac_${i}", "Practice", btn_style(mut v, th, true), Msg.PracticeDoc(i))
-                        v.button_styled("remd_${i}", "Remove", btn_style(mut v, th, false), Msg.RemoveDoc(i))
+            if s.store.docs.is_empty() {
+                v.col("docs_empty", ui.Box { style: st_card, gap: 6.0f32 }) { mut v =>
+                    v.text("docs_empty_t", "no documents uploaded yet.", st_title)
+                    v.text("docs_empty_s", "click '+ upload document' to import any PDF, Word document, or plain text file and type through it passage by passage.", st_muted)
+                }
+            } else {
+                v.scroll("docs_list", ui.Box { h: .Fill, gap: 8.0f32 }) { mut v =>
+                    for i in 0u64..s.store.docs.len() {
+                        let d = s.store.docs[i]
+                        v.row_ix(i, ui.Box { style: st_card, justify: .SpaceBetween, align: .Center }) { mut v =>
+                            v.col("doc_meta_${i}", ui.Box { w: .Hug, gap: 3.0f32 }) { mut v =>
+                                v.text("dn_${i}", d.name, st_title)
+                                v.text("dp_${i}", "passage ${d.chunk_idx + 1u64} of ${d.total_chunks}", st_muted)
+                            }
+                            v.row("doc_btns_${i}", ui.Box { w: .Hug, gap: 8.0f32 }) { mut v =>
+                                v.button_styled("prac_${i}", "practice", action_btn_style(mut v, th, true), Msg.PracticeDoc(i))
+                                v.button_styled("remd_${i}", "remove", action_btn_style(mut v, th, false), Msg.RemoveDoc(i))
+                            }
+                        }
                     }
                 }
             }
@@ -785,61 +1037,68 @@ fn draw_docs_tab(s: AppState, th: Theme, mut v: ui.View<Msg>) {
 }
 
 fn draw_playlist_tab(s: AppState, th: Theme, mut v: ui.View<Msg>) {
-    let st_title = v.style(ui.Style { color: .Some(th.text), font: ui.Font { size_pt: 15.0f32, face: ui.FACE_SEMIBOLD, explicit_face: true } })
-    let st_muted = v.style(ui.Style { color: .Some(th.muted), font: ui.Font { size_pt: 13.0f32 } })
+    let st_h = v.style(ui.Style { color: .Some(th.text), font: ui.Font.sized(18.0f32, ui.FACE_SEMIBOLD) })
+    let st_title = v.style(ui.Style { color: .Some(th.text), font: ui.Font.sized(14.0f32, ui.FACE_SEMIBOLD) })
+    let st_muted = v.style(ui.Style { color: .Some(th.muted), font: ui.Font.sized(13.0f32, ui.FACE_REGULAR) })
     let st_card = v.style(ui.Style {
         bg: .Some(th.surface),
-        border_w: 1.0f32,
-        border: .Some(th.border),
-        radius: 8.0f32,
-        pad: ui.Insets.all(14.0f32),
+        radius: 10.0f32,
+        pad: ui.Insets.xy(18.0f32, 14.0f32),
     })
     let st_field = v.style(ui.Style {
         bg: .Some(th.surface),
         border_w: 1.0f32,
         border: .Some(th.border),
         color: .Some(th.text),
-        radius: 6.0f32,
-        pad: ui.Insets.xy(10.0f32, 6.0f32),
-        font: ui.Font { size_pt: 13.0f32 },
+        radius: 8.0f32,
+        pad: ui.Insets.xy(12.0f32, 7.0f32),
+        font: ui.Font.sized(13.0f32, ui.FACE_REGULAR),
     })
 
-    // Player controls
-    v.row("player_bar", ui.Box { style: st_card, justify: .SpaceBetween, align: .Center }) { mut v =>
-        v.row("p_btns", ui.Box { w: .Hug, gap: 6.0f32, align: .Center }) { mut v =>
-            v.button_styled("prev_tr", "Prev", btn_style(mut v, th, false), Msg.PrevTrack)
-            let pp_label = if s.is_playing { "Pause" } else { "Play" }
-            v.button_styled("pp_tr", pp_label, btn_style(mut v, th, s.is_playing), Msg.TogglePlayPause)
-            v.button_styled("next_tr", "Next", btn_style(mut v, th, false), Msg.NextTrack)
-        }
-        v.row("vol_btns", ui.Box { w: .Hug, gap: 6.0f32, align: .Center }) { mut v =>
-            v.button_styled("vol_dn", "Vol -", btn_style(mut v, th, false), Msg.VolumeDown)
-            v.text("vol_pct", "${(s.store.volume * 100.0).to_u64()}%", st_title)
-            v.button_styled("vol_up", "Vol +", btn_style(mut v, th, false), Msg.VolumeUp)
-        }
-    }
+    v.row("pl_center", ui.Box { h: .Fill, justify: .Center }) { mut v =>
+        v.col("pl_wrap", ui.Box { max_w: 840.0f32, h: .Fill, gap: 14.0f32 }) { mut v =>
+            v.col("pl_hdr", ui.Box { gap: 2.0f32 }) { mut v =>
+                v.text("pl_h", "adaptive music playlist", st_h)
+                v.text("pl_sub", "plays smoothly at 1.0x while typing accurately — ducks to 0.6x speed & 25% volume on wrong keys", st_muted)
+            }
 
-    // Add local files or YouTube / Spotify URL
-    v.row("add_music_bar", ui.Box { gap: 8.0f32, align: .Center }) { mut v =>
-        v.button_styled("add_local", "Add Audio Files", btn_style(mut v, th, true), Msg.AddLocalAudio)
-        v.field("url_in", "Paste YouTube or Spotify URL...", s.url_input, ui.FieldSpec { style: st_field }, Msg.UrlInputChanged)
-        v.button_styled("add_url", "Add URL", btn_style(mut v, th, false), Msg.AddUrlAudio)
-    }
+            v.row("player_bar", ui.Box { style: st_card, justify: .SpaceBetween, align: .Center }) { mut v =>
+                v.row("p_btns", ui.Box { w: .Hug, gap: 8.0f32, align: .Center }) { mut v =>
+                    v.button_styled("prev_tr", "‹ prev", action_btn_style(mut v, th, false), Msg.PrevTrack)
+                    let pp_label = if s.is_playing { "pause" } else { "play" }
+                    v.button_styled("pp_tr", pp_label, action_btn_style(mut v, th, true), Msg.TogglePlayPause)
+                    v.button_styled("next_tr", "next ›", action_btn_style(mut v, th, false), Msg.NextTrack)
+                }
+                v.row("vol_btns", ui.Box { w: .Hug, gap: 8.0f32, align: .Center }) { mut v =>
+                    v.button_styled("vol_dn", "−", action_btn_style(mut v, th, false), Msg.VolumeDown)
+                    v.text("vol_pct", "vol ${(s.store.volume * 100.0).to_u64()}%", st_title)
+                    v.button_styled("vol_up", "+", action_btn_style(mut v, th, false), Msg.VolumeUp)
+                }
+            }
 
-    if s.store.playlist.is_empty() {
-        v.col("pl_empty", ui.Box { style: st_card }) { mut v =>
-            v.text("pl_empty_t", "Playlist is empty. Add local audio files (.mp3, .wav, .flac, .m4a) or a YouTube/Spotify URL.", st_muted)
-        }
-    } else {
-        v.scroll("pl_list", ui.Box { h: .Fill, gap: 6.0f32 }) { mut v =>
-            for i in 0u64..s.store.playlist.len() {
-                let tr = s.store.playlist[i]
-                let active = if s.current_track_idx is .Some(ci) { ci == i } else { false }
-                v.row_ix(i, ui.Box { style: st_card, justify: .SpaceBetween, align: .Center }) { mut v =>
-                    v.text("tr_t_${i}", tr.title, st_title)
-                    v.row("tr_b_${i}", ui.Box { w: .Hug, gap: 6.0f32 }) { mut v =>
-                        v.button_styled("play_${i}", if active && s.is_playing { "Playing" } else { "Play" }, btn_style(mut v, th, active), Msg.PlayTrack(i))
-                        v.button_styled("remt_${i}", "Remove", btn_style(mut v, th, false), Msg.RemoveTrack(i))
+            v.row("add_music_bar", ui.Box { gap: 8.0f32, align: .Center }) { mut v =>
+                v.button_styled("add_local", "+ local audio", action_btn_style(mut v, th, true), Msg.AddLocalAudio)
+                v.field("url_in", "paste YouTube or Spotify track URL...", s.url_input, ui.FieldSpec { style: st_field }, Msg.UrlInputChanged)
+                v.button_styled("add_url", "add url", action_btn_style(mut v, th, false), Msg.AddUrlAudio)
+            }
+
+            if s.store.playlist.is_empty() {
+                v.col("pl_empty", ui.Box { style: st_card, gap: 4.0f32 }) { mut v =>
+                    v.text("pl_empty_t", "no tracks in playlist yet.", st_title)
+                    v.text("pl_empty_s", "add local .mp3 / .wav / .flac / .m4a files or paste a YouTube / Spotify URL above.", st_muted)
+                }
+            } else {
+                v.scroll("pl_list", ui.Box { h: .Fill, gap: 8.0f32 }) { mut v =>
+                    for i in 0u64..s.store.playlist.len() {
+                        let tr = s.store.playlist[i]
+                        let active = if s.current_track_idx is .Some(ci) { ci == i } else { false }
+                        v.row_ix(i, ui.Box { style: st_card, justify: .SpaceBetween, align: .Center }) { mut v =>
+                            v.text("tr_t_${i}", tr.title, st_title)
+                            v.row("tr_b_${i}", ui.Box { w: .Hug, gap: 8.0f32 }) { mut v =>
+                                v.button_styled("play_${i}", if active && s.is_playing { "playing" } else { "play" }, action_btn_style(mut v, th, active), Msg.PlayTrack(i))
+                                v.button_styled("remt_${i}", "remove", action_btn_style(mut v, th, false), Msg.RemoveTrack(i))
+                            }
+                        }
                     }
                 }
             }
@@ -848,40 +1107,43 @@ fn draw_playlist_tab(s: AppState, th: Theme, mut v: ui.View<Msg>) {
 }
 
 fn draw_history_tab(s: AppState, th: Theme, mut v: ui.View<Msg>) {
-    let st_title = v.style(ui.Style { color: .Some(th.text), font: ui.Font { size_pt: 15.0f32, face: ui.FACE_SEMIBOLD, explicit_face: true } })
-    let st_muted = v.style(ui.Style { color: .Some(th.muted), font: ui.Font { size_pt: 13.0f32 } })
-    let st_accent = v.style(ui.Style { color: .Some(th.accent), font: ui.Font { size_pt: 15.0f32, face: ui.FACE_BOLD, explicit_face: true } })
+    let st_h = v.style(ui.Style { color: .Some(th.text), font: ui.Font.sized(18.0f32, ui.FACE_SEMIBOLD) })
+    let st_title = v.style(ui.Style { color: .Some(th.text), font: ui.Font.sized(14.0f32, ui.FACE_SEMIBOLD) })
+    let st_muted = v.style(ui.Style { color: .Some(th.muted), font: ui.Font.sized(13.0f32, ui.FACE_REGULAR) })
+    let st_accent = v.style(ui.Style { color: .Some(th.accent), font: ui.Font.sized(16.0f32, ui.FACE_TABULAR_MONO) })
     let st_card = v.style(ui.Style {
         bg: .Some(th.surface),
-        border_w: 1.0f32,
-        border: .Some(th.border),
-        radius: 8.0f32,
-        pad: ui.Insets.all(14.0f32),
+        radius: 10.0f32,
+        pad: ui.Insets.xy(18.0f32, 14.0f32),
     })
 
-    v.row("hist_hdr", ui.Box { justify: .SpaceBetween, align: .Center }) { mut v =>
-        v.text("hist_h", "Typing History", st_title)
-        v.button_styled("clear_hist", "Clear History", btn_style(mut v, th, false), Msg.ClearHistory)
-    }
+    v.row("hist_center", ui.Box { h: .Fill, justify: .Center }) { mut v =>
+        v.col("hist_wrap", ui.Box { max_w: 840.0f32, h: .Fill, gap: 14.0f32 }) { mut v =>
+            v.row("hist_hdr", ui.Box { justify: .SpaceBetween, align: .Center }) { mut v =>
+                v.text("hist_h", "session history", st_h)
+                v.button_styled("clear_hist", "clear history", action_btn_style(mut v, th, false), Msg.ClearHistory)
+            }
 
-    if s.store.history.is_empty() {
-        v.col("hist_empty", ui.Box { style: st_card }) { mut v =>
-            v.text("hist_empty_t", "No completed sessions yet. Finish a typing test or passage to record your WPM and accuracy.", st_muted)
-        }
-    } else {
-        v.scroll("hist_list", ui.Box { h: .Fill, gap: 6.0f32 }) { mut v =>
-            let n = s.store.history.len()
-            for rev_i in 0u64..n {
-                let i = n - 1u64 - rev_i
-                let h = s.store.history[i]
-                v.row_ix(i, ui.Box { style: st_card, justify: .SpaceBetween, align: .Center }) { mut v =>
-                    v.col("hm_${i}", ui.Box { w: .Hug, gap: 2.0f32 }) { mut v =>
-                        v.text("hmode_${i}", h.mode, st_title)
-                        v.text("hdate_${i}", h.date, st_muted)
-                    }
-                    v.row("hs_${i}", ui.Box { w: .Hug, gap: 16.0f32, align: .Center }) { mut v =>
-                        v.text("hwpm_${i}", "${h.wpm} WPM", st_accent)
-                        v.text("hacc_${i}", "${h.accuracy}%", st_title)
+            if s.store.history.is_empty() {
+                v.col("hist_empty", ui.Box { style: st_card }) { mut v =>
+                    v.text("hist_empty_t", "no completed sessions yet — finish a test to log your WPM and accuracy.", st_muted)
+                }
+            } else {
+                v.scroll("hist_list", ui.Box { h: .Fill, gap: 8.0f32 }) { mut v =>
+                    let n = s.store.history.len()
+                    for rev_i in 0u64..n {
+                        let i = n - 1u64 - rev_i
+                        let h = s.store.history[i]
+                        v.row_ix(i, ui.Box { style: st_card, justify: .SpaceBetween, align: .Center }) { mut v =>
+                            v.col("hm_${i}", ui.Box { w: .Hug, gap: 2.0f32 }) { mut v =>
+                                v.text("hmode_${i}", h.mode, st_title)
+                                v.text("hdate_${i}", h.date, st_muted)
+                            }
+                            v.row("hs_${i}", ui.Box { w: .Hug, gap: 20.0f32, align: .Center }) { mut v =>
+                                v.text("hwpm_${i}", "${h.wpm} wpm", st_accent)
+                                v.text("hacc_${i}", "${h.accuracy}% acc", st_title)
+                            }
+                        }
                     }
                 }
             }
@@ -890,80 +1152,126 @@ fn draw_history_tab(s: AppState, th: Theme, mut v: ui.View<Msg>) {
 }
 
 fn draw_updates_tab(s: AppState, th: Theme, mut v: ui.View<Msg>) {
-    let st_title = v.style(ui.Style { color: .Some(th.text), font: ui.Font { size_pt: 15.0f32, face: ui.FACE_SEMIBOLD, explicit_face: true } })
-    let st_muted = v.style(ui.Style { color: .Some(th.muted), font: ui.Font { size_pt: 13.0f32 } })
-    let st_accent = v.style(ui.Style { color: .Some(th.accent), font: ui.Font { size_pt: 15.0f32, face: ui.FACE_BOLD, explicit_face: true } })
+    let st_h = v.style(ui.Style { color: .Some(th.text), font: ui.Font.sized(18.0f32, ui.FACE_SEMIBOLD) })
+    let st_title = v.style(ui.Style { color: .Some(th.text), font: ui.Font.sized(14.0f32, ui.FACE_SEMIBOLD) })
+    let st_muted = v.style(ui.Style { color: .Some(th.muted), font: ui.Font.sized(13.0f32, ui.FACE_REGULAR) })
+    let st_accent = v.style(ui.Style { color: .Some(th.accent), font: ui.Font.sized(15.0f32, ui.FACE_SEMIBOLD) })
     let st_card = v.style(ui.Style {
         bg: .Some(th.surface),
-        border_w: 1.0f32,
-        border: .Some(th.border),
-        radius: 8.0f32,
-        pad: ui.Insets.all(16.0f32),
+        radius: 10.0f32,
+        pad: ui.Insets.all(18.0f32),
     })
     let st_field = v.style(ui.Style {
-        bg: .Some(th.surface),
+        bg: .Some(th.bg),
         border_w: 1.0f32,
         border: .Some(th.border),
         color: .Some(th.text),
-        radius: 6.0f32,
-        pad: ui.Insets.xy(10.0f32, 6.0f32),
-        font: ui.Font { size_pt: 13.0f32 },
+        radius: 8.0f32,
+        pad: ui.Insets.xy(12.0f32, 7.0f32),
+        font: ui.Font.sized(13.0f32, ui.FACE_MONO),
     })
 
-    v.col("upd_card", ui.Box { style: st_card, gap: 12.0f32 }) { mut v =>
-        v.row("upd_hdr_row", ui.Box { justify: .SpaceBetween, align: .Center }) { mut v =>
-            v.text("upd_hdr", "GitHub Updates (Current: v${APP_VERSION})", st_title)
-            let auto_label = if s.store.auto_update { "Auto-Update: ON" } else { "Auto-Update: OFF" }
-            v.button_styled("upd_auto_btn", auto_label, btn_style(mut v, th, s.store.auto_update), Msg.ToggleAutoUpdate)
-        }
-        v.text("upd_desc", "Checks GitHub Releases 4x/day (every 6 hours). Attach typeflow.exe to your GitHub Release and write patch notes in the release description.", st_muted)
-        v.row("upd_url_row", ui.Box { gap: 8.0f32, align: .Center }) { mut v =>
-            v.field("upd_repo_in", "owner/repo (e.g. yourname/typeflow)", s.store.github_repo, ui.FieldSpec { style: st_field }, Msg.UpdateRepoChanged)
-            v.button_styled("upd_chk", "Check Now", btn_style(mut v, th, true), Msg.CheckUpdate)
-        }
-        if s.update_info is .Some(info) {
-            v.col("upd_avail", ui.Box { gap: 8.0f32 }) { mut v =>
-                v.text("upd_ver", "Update available: v${info.version}", st_accent)
-                if !info.notes.is_empty() {
-                    v.text("upd_notes_hdr", "Patch Notes:", st_title)
-                    v.scroll("upd_notes_scroll", ui.Box { max_h: 160.0f32, style: st_card }) { mut v =>
-                        v.text("upd_notes", info.notes, st_muted)
+    v.row("upd_center", ui.Box { justify: .Center }) { mut v =>
+        v.col("upd_card", ui.Box { max_w: 840.0f32, style: st_card, gap: 14.0f32 }) { mut v =>
+            v.row("upd_hdr_row", ui.Box { justify: .SpaceBetween, align: .Center }) { mut v =>
+                v.text("upd_hdr", "github releases updater · v${APP_VERSION}", st_h)
+                let auto_label = if s.store.auto_update { "auto-update: on" } else { "auto-update: off" }
+                v.button_styled("upd_auto_btn", auto_label, action_btn_style(mut v, th, s.store.auto_update), Msg.ToggleAutoUpdate)
+            }
+            v.text("upd_desc", "checks GitHub Releases 4x/day (every 6 hours) silently in the background. attach typeflow.exe to your release and write patch notes in the release body.", st_muted)
+            v.row("upd_url_row", ui.Box { gap: 8.0f32, align: .Center }) { mut v =>
+                v.field("upd_repo_in", "owner/repo (e.g. Ehuman0/typeflow)", s.store.github_repo, ui.FieldSpec { style: st_field }, Msg.UpdateRepoChanged)
+                v.button_styled("upd_chk", "check now", action_btn_style(mut v, th, true), Msg.CheckUpdate)
+            }
+            if s.update_info is .Some(info) {
+                v.col("upd_avail", ui.Box { gap: 10.0f32 }) { mut v =>
+                    v.text("upd_ver", "new release available: v${info.version}", st_accent)
+                    if !info.notes.is_empty() {
+                        v.text("upd_notes_hdr", "patch notes", st_title)
+                        v.scroll("upd_notes_scroll", ui.Box { max_h: 160.0f32 }) { mut v =>
+                            v.text("upd_notes", info.notes, st_muted)
+                        }
                     }
+                    let btn_txt = if s.update_staged { "restart into v${info.version}" } else { "download, install & relaunch" }
+                    v.button_styled("upd_install", btn_txt, action_btn_style(mut v, th, true), Msg.ApplyUpdate)
                 }
-                let btn_txt = if s.update_staged { "Restart to v${info.version}" } else { "Download, Install & Relaunch" }
-                v.button_styled("upd_install", btn_txt, btn_style(mut v, th, true), Msg.ApplyUpdate)
             }
         }
     }
 }
 
-fn draw(s: AppState, mut v: ui.View<Msg>) {
+pub fn draw(s: AppState, mut v: ui.View<Msg>) {
+    // Bind window-wide typing keys before opening containers so no click/focus is ever required
+    bind_typing_keys(s, mut v)
+
     let th = get_theme(s.store.theme)
     let st_root = v.style(ui.Style {
         bg: .Some(th.bg),
-        pad: ui.Insets.all(24.0f32),
+        pad: ui.Insets.xy(36.0f32, 24.0f32),
+    })
+    let st_logo_box = v.style(ui.Style {
+        bg: .Some(th.accent),
+        radius: 8.0f32,
     })
     let st_logo = v.style(ui.Style {
-        color: .Some(th.accent),
-        font: ui.Font { size_pt: 22.0f32, face: ui.FACE_BOLD, explicit_face: true },
+        color: .Some(th.text),
+        font: ui.Font.sized(20.0f32, ui.FACE_BOLD),
+    })
+    let st_theme_pill = v.style(ui.Style {
+        bg: .Some(th.surface),
+        radius: 8.0f32,
+        pad: ui.Insets.xy(6.0f32, 3.0f32),
     })
     let st_status = v.style(ui.Style {
         color: .Some(th.secondary),
-        font: ui.Font { size_pt: 12.0f32 },
+        font: ui.Font.sized(12.0f32, ui.FACE_MONO),
+    })
+    let st_audio_pill = v.style(ui.Style {
+        bg: .Some(th.surface),
+        color: .Some(if s.audio_ducked { th.error } else if s.is_playing { th.accent } else { th.muted }),
+        pad: ui.Insets.xy(10.0f32, 5.0f32),
+        radius: 6.0f32,
+        font: ui.Font.sized(12.0f32, ui.FACE_MONO),
     })
 
-    v.col("root", ui.Box { style: st_root, h: .Fill, gap: 18.0f32 }) { mut v =>
-        // Top navigation bar
-        v.row("topbar", ui.Box { justify: .SpaceBetween, align: .Center }) { mut v =>
-            v.row("nav_left", ui.Box { w: .Hug, gap: 16.0f32, align: .Center }) { mut v =>
-                v.text("logo", "typeflow", st_logo)
-                v.button_styled("tab_type", "Type", btn_style(mut v, th, s.tab == .Type), Msg.SelectTab(.Type))
-                v.button_styled("tab_docs", "Documents", btn_style(mut v, th, s.tab == .Documents), Msg.SelectTab(.Documents))
-                v.button_styled("tab_pl", "Playlist", btn_style(mut v, th, s.tab == .Playlist), Msg.SelectTab(.Playlist))
-                v.button_styled("tab_hist", "History", btn_style(mut v, th, s.tab == .History), Msg.SelectTab(.History))
-                v.button_styled("tab_upd", "v${APP_VERSION}", btn_style(mut v, th, s.tab == .Updates), Msg.SelectTab(.Updates))
+    v.col("root", ui.Box { style: st_root, h: .Fill, gap: 16.0f32 }) { mut v =>
+        // Centered top header bar
+        v.row("topbar_center", ui.Box { justify: .Center }) { mut v =>
+            v.row("topbar", ui.Box { max_w: 960.0f32, justify: .SpaceBetween, align: .Center }) { mut v =>
+                v.row("nav_left", ui.Box { w: .Hug, gap: 10.0f32, align: .Center }) { mut v =>
+                    // Simple geometric TYPEFLOW keycap logo mark (stylized T + cursor bar)
+                    v.col("logo_mark", ui.Box { w: .Fixed { pt: 30.0f32 }, h: .Fixed { pt: 30.0f32 }, style: st_logo_box, align: .Center, justify: .Center }) { mut v =>
+                        v.canvas_static("logo_vec", ui.Size { w: 30.0f32, h: 30.0f32 }) { mut c =>
+                            let ink = ui.canvas.StrokeStyle { width: 2.4f32, ink: th.on_accent, caps: 1u32 }
+                            let bar = ui.canvas.StrokeStyle { width: 2.2f32, ink: th.secondary, caps: 1u32 }
+                            // T crossbar & stem
+                            c.line(ui.canvas.Pt { x: 7.0f32, y: 9.0f32 }, ui.canvas.Pt { x: 18.0f32, y: 9.0f32 }, ink)
+                            c.line(ui.canvas.Pt { x: 12.5f32, y: 9.0f32 }, ui.canvas.Pt { x: 12.5f32, y: 21.5f32 }, ink)
+                            // Flowing caret spark beside T
+                            let spark_ink = if s.store.theme == .Spark { ink } else { bar }
+                            c.line(ui.canvas.Pt { x: 22.0f32, y: 8.5f32 }, ui.canvas.Pt { x: 22.0f32, y: 21.5f32 }, spark_ink)
+                        }
+                    }
+                    v.text("logo", "TYPEFLOW", st_logo)
+                    v.spacer("nav_gap", .Fixed { pt: 10.0f32 }, .Fixed { pt: 1.0f32 })
+                    v.button_styled("tab_type", "type", nav_tab_style(mut v, th, s.tab == .Type), Msg.SelectTab(.Type))
+                    v.button_styled("tab_docs", "documents", nav_tab_style(mut v, th, s.tab == .Documents), Msg.SelectTab(.Documents))
+                    v.button_styled("tab_pl", "playlist", nav_tab_style(mut v, th, s.tab == .Playlist), Msg.SelectTab(.Playlist))
+                    v.button_styled("tab_hist", "history", nav_tab_style(mut v, th, s.tab == .History), Msg.SelectTab(.History))
+                    v.button_styled("tab_upd", "v${APP_VERSION}", nav_tab_style(mut v, th, s.tab == .Updates), Msg.SelectTab(.Updates))
+                }
+                v.row("nav_right", ui.Box { w: .Hug, gap: 10.0f32, align: .Center }) { mut v =>
+                    if s.is_playing {
+                        let a_txt = if s.audio_ducked { "♪ 0.6x slowed" } else { "♪ 1.0x playing" }
+                        v.text("audio_pill", a_txt, st_audio_pill)
+                    }
+                    v.row("theme_sw", ui.Box { w: .Hug, style: st_theme_pill, gap: 2.0f32, align: .Center }) { mut v =>
+                        v.button_styled("th_light", "light", subbar_item_style(mut v, th, s.store.theme == .Light), Msg.SetTheme(.Light))
+                        v.button_styled("th_dark", "dark", subbar_item_style(mut v, th, s.store.theme == .Dark), Msg.SetTheme(.Dark))
+                        v.button_styled("th_spark", "spark", subbar_item_style(mut v, th, s.store.theme == .Spark), Msg.SetTheme(.Spark))
+                    }
+                }
             }
-            v.button_styled("theme_btn", th.name, btn_style(mut v, th, false), Msg.CycleTheme)
         }
 
         if !s.update_banner_dismissed {
@@ -973,22 +1281,26 @@ fn draw(s: AppState, mut v: ui.View<Msg>) {
                     border_w: 1.0f32,
                     border: .Some(th.accent),
                     radius: 8.0f32,
-                    pad: ui.Insets.xy(12.0f32, 8.0f32),
+                    pad: ui.Insets.xy(14.0f32, 8.0f32),
                 })
-                v.row("upd_banner", ui.Box { style: st_banner, justify: .SpaceBetween, align: .Center }) { mut v =>
-                    let b_txt = if s.update_staged { "v${info.version} ready to install" } else { "Update v${info.version} available!" }
-                    v.text("upd_b_txt", b_txt, st_status)
-                    v.row("upd_b_btns", ui.Box { w: .Hug, gap: 6.0f32 }) { mut v =>
-                        v.button_styled("upd_b_notes", "Patch Notes", btn_style(mut v, th, false), Msg.SelectTab(.Updates))
-                        v.button_styled("upd_b_go", if s.update_staged { "Restart" } else { "Update" }, btn_style(mut v, th, true), Msg.ApplyUpdate)
-                        v.button_styled("upd_b_no", "Later", btn_style(mut v, th, false), Msg.DismissUpdateBanner)
+                v.row("upd_b_center", ui.Box { justify: .Center }) { mut v =>
+                    v.row("upd_banner", ui.Box { max_w: 960.0f32, style: st_banner, justify: .SpaceBetween, align: .Center }) { mut v =>
+                        let b_txt = if s.update_staged { "v${info.version} ready to install" } else { "update v${info.version} available" }
+                        v.text("upd_b_txt", b_txt, st_status)
+                        v.row("upd_b_btns", ui.Box { w: .Hug, gap: 8.0f32 }) { mut v =>
+                            v.button_styled("upd_b_notes", "patch notes", action_btn_style(mut v, th, false), Msg.SelectTab(.Updates))
+                            v.button_styled("upd_b_go", if s.update_staged { "restart" } else { "update" }, action_btn_style(mut v, th, true), Msg.ApplyUpdate)
+                            v.button_styled("upd_b_no", "later", action_btn_style(mut v, th, false), Msg.DismissUpdateBanner)
+                        }
                     }
                 }
             }
         }
 
         if !s.status_msg.is_empty() {
-            v.text("status_bar", s.status_msg, st_status)
+            v.row("status_center", ui.Box { justify: .Center }) { mut v =>
+                v.text("status_bar", s.status_msg, st_status)
+            }
         }
 
         match s.tab {
@@ -1011,27 +1323,70 @@ pub fn main() -> u8 {
         defer AudioSys.shutdown()
 
         let store = load_store()
+        if store.github_repo.is_empty() {
+            store.github_repo = "Ehuman0/typeflow"
+        }
         let seed = now_ms()
         let state = AppState {
             store,
             typing: TypingState.new(.Timed30, seed),
+            last_key_ms: seed,
+            last_blink_ms: seed,
         }
-        if !state.store.github_repo.is_empty() && should_auto_check(state.store.last_update_check_ms, seed) {
-            state.store.last_update_check_ms = seed
-            save_store(state.store)
-            if (try check_github_release(state.store.github_repo)) is .Ok(info) {
-                if is_newer_version(APP_VERSION, info.version) {
-                    state.update_info = .Some(move info)
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        let opened = false
+        let clean = true
+        defer { if !clean { r.abort_turn() } }
+
+        while !r.should_exit() {
+            clean = false
+            r.sh.clear()
+            r.sh.window(ui.app.MAIN, "TYPEFLOW", 1080.0f32, 720.0f32)
+            r.reconcile_windows()
+            if !opened {
+                if !r.is_open(ui.app.MAIN) { clean = true; return 2u8 }
+                opened = true
+                AudioSys.set_window_icon()
+                let _ = r.send(mut state, ui.app.MAIN, Msg.Tick, |mut s, move msg, mut cmds| {
+                    handle_msg(mut s, move msg, mut cmds)
+                })
+            }
+            let pump = r.begin_pre_shell()
+            loop {
+                match move pump {
+                    .Done => {
+                        if r.is_post_route() { break }
+                        if r.check_quit_after_step() { clean = true; return 0u8 }
+                        let qp = r.maybe_queue_quit()
+                        if !(qp is .Done) {
+                            pump = move qp
+                            continue
+                        }
+                        r.reconcile_wakes()
+                        r.begin_post_route()
+                        pump = r.poll_and_begin_route()
+                    }
+                    .Draw { slot } => {
+                        let leased = r.take_slot(slot)
+                        if move leased is .Some(lw) {
+                            defer r.restore_slot(slot, move lw)
+                            draw(state, mut lw.session.scene.draft)
+                        }
+                        pump = r.after_draw()
+                    }
+                    .On { slot, msg } => {
+                        let sink = r.begin_on_any(slot)
+                        handle_msg(mut state, move msg, mut sink)
+                        pump = r.end_on_any(slot, move sink)
+                    }
+                    .ShellChange { .. } => {
+                        pump = .Done
+                    }
                 }
             }
+            clean = true
         }
-        ui.app.run(
-            "TypeFlow",
-            1020.0f32,
-            680.0f32,
-            move state,
-            |s, mut v| { draw(s, mut v) },
-            |mut s, move msg, mut cmds| { handle_msg(mut s, move msg, mut cmds) },
-        )
+        0u8
     }
 }

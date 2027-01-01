@@ -21,14 +21,14 @@ fn rgb(hex: u32) -> ui.Color {
 
 pub fn get_theme(id: ThemeId) -> Theme {
     match id {
-        // Monkeytype-inspired dark theme with #afafda accent
-        .MonkeyLavender => Theme {
+        // Spark: charcoal slate with #afafda lavender accent
+        .Spark => Theme {
             is_dark: true,
-            name: "Monkeytype (#afafda)",
+            name: "spark",
             bg: rgb(0x323437u32),
             surface: rgb(0x2C2E31u32),
-            surface_hover: rgb(0x3A3D41u32),
-            border: rgb(0x45484Du32),
+            surface_hover: rgb(0x3C3F44u32),
+            border: rgb(0x3E4146u32),
             accent: rgb(0xAFAFDAu32),
             secondary: rgb(0xAFAFDAu32),
             text: rgb(0xD1D0C5u32),
@@ -36,34 +36,34 @@ pub fn get_theme(id: ThemeId) -> Theme {
             error: rgb(0xCA4754u32),
             on_accent: rgb(0x1E1F22u32),
         }
-        // #6579BE & #eab099 Dark
-        .PeriwinkleDark => Theme {
+        // Dark: #6579BE & #eab099
+        .Dark => Theme {
             is_dark: true,
-            name: "Periwinkle & Peach Dark",
-            bg: rgb(0x181A24u32),
-            surface: rgb(0x222536u32),
-            surface_hover: rgb(0x2B2F45u32),
-            border: rgb(0x353A54u32),
+            name: "dark",
+            bg: rgb(0x161822u32),
+            surface: rgb(0x1F2232u32),
+            surface_hover: rgb(0x292E43u32),
+            border: rgb(0x313750u32),
             accent: rgb(0x6579BEu32),
             secondary: rgb(0xEAB099u32),
-            text: rgb(0xEEF0F8u32),
-            muted: rgb(0x7C829Eu32),
+            text: rgb(0xECEFF8u32),
+            muted: rgb(0x6E7594u32),
             error: rgb(0xE06C75u32),
             on_accent: rgb(0xFFFFFFu32),
         }
-        // #6579BE & #eab099 Light
-        .PeriwinkleLight => Theme {
+        // Light: #6579BE & #eab099
+        .Light => Theme {
             is_dark: false,
-            name: "Periwinkle & Peach Light",
-            bg: rgb(0xF6F7FBu32),
-            surface: rgb(0xFFFFFFu32),
-            surface_hover: rgb(0xEBEEF7u32),
-            border: rgb(0xD8DCEAu32),
+            name: "light",
+            bg: rgb(0xF4F5FAu32),
+            surface: rgb(0xE7EAF4u32),
+            surface_hover: rgb(0xDCE0F0u32),
+            border: rgb(0xCFD5E8u32),
             accent: rgb(0x6579BEu32),
             secondary: rgb(0xEAB099u32),
-            text: rgb(0x222536u32),
-            muted: rgb(0x888EA8u32),
-            error: rgb(0xC94A4Au32),
+            text: rgb(0x232738u32),
+            muted: rgb(0x8C93B0u32),
+            error: rgb(0xD1495Bu32),
             on_accent: rgb(0xFFFFFFu32),
         }
     }

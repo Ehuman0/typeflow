@@ -382,3 +382,174 @@ int32_t tf_open_file_dialog(const char *filter_utf8, size_t filter_len, int32_t 
         return (int32_t)u8len;
     }
 }
+
+// Runs a command line completely hidden (CREATE_NO_WINDOW) so no CMD window ever flashes.
+// Captures stdout into `out_buf` (up to `out_cap - 1` bytes) and returns bytes read (>= 0) on exit code 0,
+// or negative error code (-1 spawn failed, -2 non-zero exit code).
+int32_t tf_run_hidden(const char *cmd_utf8, size_t cmd_len, char *out_buf, size_t out_cap) {
+    if (!cmd_utf8 || cmd_len == 0) return -1;
+    if (out_buf && out_cap > 0) out_buf[0] = 0;
+
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, cmd_utf8, (int)cmd_len, NULL, 0);
+    if (wlen <= 0) return -1;
+    wchar_t *wcmd = (wchar_t *)malloc((size_t)(wlen + 1) * sizeof(wchar_t));
+    if (!wcmd) return -1;
+    MultiByteToWideChar(CP_UTF8, 0, cmd_utf8, (int)cmd_len, wcmd, wlen);
+    wcmd[wlen] = 0;
+
+    SECURITY_ATTRIBUTES sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE hRead = NULL, hWrite = NULL;
+    if (!CreatePipe(&hRead, &hWrite, &sa, 0)) {
+        free(wcmd);
+        return -1;
+    }
+    SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = hWrite;
+    si.hStdError = hWrite;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+
+    BOOL ok = CreateProcessW(
+        NULL, wcmd, NULL, NULL, TRUE,
+        CREATE_NO_WINDOW,
+        NULL, NULL, &si, &pi
+    );
+    free(wcmd);
+    CloseHandle(hWrite);
+
+    if (!ok) {
+        CloseHandle(hRead);
+        return -1;
+    }
+
+    size_t total = 0;
+    char tmp[2048];
+    DWORD nread = 0;
+    while (ReadFile(hRead, tmp, sizeof(tmp), &nread, NULL) && nread > 0) {
+        if (out_buf && out_cap > 1 && total + 1 < out_cap) {
+            size_t room = out_cap - 1 - total;
+            size_t copy_n = (size_t)nread < room ? (size_t)nread : room;
+            memcpy(out_buf + total, tmp, copy_n);
+            total += copy_n;
+            out_buf[total] = 0;
+        }
+    }
+    CloseHandle(hRead);
+
+    WaitForSingleObject(pi.hProcess, 60000);
+    DWORD exit_code = 1;
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    if (exit_code != 0) return -2;
+    return (int32_t)total;
+}
+
+// Spawns a detached background command completely hidden (CREATE_NO_WINDOW | DETACHED_PROCESS).
+int32_t tf_spawn_detached_hidden(const char *cmd_utf8, size_t cmd_len) {
+    if (!cmd_utf8 || cmd_len == 0) return -1;
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, cmd_utf8, (int)cmd_len, NULL, 0);
+    if (wlen <= 0) return -1;
+    wchar_t *wcmd = (wchar_t *)malloc((size_t)(wlen + 1) * sizeof(wchar_t));
+    if (!wcmd) return -1;
+    MultiByteToWideChar(CP_UTF8, 0, cmd_utf8, (int)cmd_len, wcmd, wlen);
+    wcmd[wlen] = 0;
+
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+
+    BOOL ok = CreateProcessW(
+        NULL, wcmd, NULL, NULL, FALSE,
+        CREATE_NO_WINDOW | DETACHED_PROCESS,
+        NULL, NULL, &si, &pi
+    );
+    free(wcmd);
+    if (!ok) return -1;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return 0;
+}
+
+static BOOL CALLBACK enum_pid_hwnd(HWND hwnd, LPARAM lparam) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == GetCurrentProcessId() && IsWindowVisible(hwnd)) {
+        *(HWND *)lparam = hwnd;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+// Draws a simple 32x32 rounded keycap logo with a stylized "T|" glyph and attaches it to the app window.
+void tf_set_window_icon(void) {
+    HWND target = GetActiveWindow();
+    if (!target) {
+        EnumWindows(enum_pid_hwnd, (LPARAM)&target);
+    }
+    if (!target) return;
+
+    const int S = 32;
+    uint32_t pixels[32 * 32];
+    for (int y = 0; y < S; y++) {
+        for (int x = 0; x < S; x++) {
+            // Rounded square SDF (radius 7px, margin 2px)
+            float dx = (float)(x < 16 ? (9 - x) : (x - 22));
+            float dy = (float)(y < 16 ? (9 - y) : (y - 22));
+            float ax = dx > 0.0f ? dx : 0.0f;
+            float ay = dy > 0.0f ? dy : 0.0f;
+            float dist = ax * ax + ay * ay;
+            int in_box = (x >= 2 && x <= 29 && y >= 2 && y <= 29) && (dist <= 49.0f);
+            if (!in_box) {
+                pixels[y * S + x] = 0x00000000u;
+                continue;
+            }
+            // Stylized 'T' + blinking-bar spark on the right
+            int in_t_top = (y >= 8 && y <= 11 && x >= 7 && x <= 19);
+            int in_t_stem = (y >= 11 && y <= 23 && x >= 11 && x <= 14);
+            int in_cursor = (y >= 8 && y <= 23 && x >= 22 && x <= 24);
+            if (in_t_top || in_t_stem) {
+                pixels[y * S + x] = 0xFFFFFFFFu;
+            } else if (in_cursor) {
+                pixels[y * S + x] = 0xFFEAB099u;
+            } else {
+                pixels[y * S + x] = 0xFF6579BEu;
+            }
+        }
+    }
+
+    HBITMAP hColor = CreateBitmap(S, S, 1, 32, pixels);
+    HBITMAP hMask = CreateBitmap(S, S, 1, 1, NULL);
+    if (hColor && hMask) {
+        ICONINFO ii;
+        memset(&ii, 0, sizeof(ii));
+        ii.fIcon = TRUE;
+        ii.hbmColor = hColor;
+        ii.hbmMask = hMask;
+        HICON hIcon = CreateIconIndirect(&ii);
+        if (hIcon) {
+            SendMessageW(target, WM_SETICON, ICON_BIG, (LPARAM)hIcon);
+            SendMessageW(target, WM_SETICON, ICON_SMALL, (LPARAM)hIcon);
+        }
+    }
+    if (hColor) DeleteObject(hColor);
+    if (hMask) DeleteObject(hMask);
+}

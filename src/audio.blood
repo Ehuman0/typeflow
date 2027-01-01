@@ -10,6 +10,25 @@ pub extern service AudioSys {
     fn is_finished() -> i32 = "tf_audio_is_finished"
     fn shutdown() = "tf_audio_shutdown"
     fn open_file_dialog(filter: [u8], multi: i32, mut out: [u8]) -> i32 = "tf_open_file_dialog"
+    fn run_hidden(cmd: [u8], mut out: [u8]) -> i32 = "tf_run_hidden"
+    fn spawn_detached_hidden(cmd: [u8]) -> i32 = "tf_spawn_detached_hidden"
+    fn set_window_icon() = "tf_set_window_icon"
+}
+
+pub fn run_cmd_hidden(cmdline: str) -> Result<str, i32> needs { AudioSys } {
+    let cap: u64 = 65536u64
+    let buf: Vec<u8> = Vec.filled(cap, 0u8)
+    let rc = AudioSys.run_hidden(
+        std.bytes.of_str(cmdline).view_of(),
+        mut buf.items.slice_mut(0u64, cap),
+    )
+    if rc < 0i32 {
+        return .Err(rc)
+    }
+    let out = std.text.from_utf8_slice(buf.slice(0u64, rc.to_u64()).view_of()) catch {
+        std.Malformed { .. } => ""
+    }
+    .Ok(move out)
 }
 
 pub fn pick_files_win(filter: str, multi: bool) -> Vec<str> needs { AudioSys } {
@@ -21,7 +40,9 @@ pub fn pick_files_win(filter: str, multi: bool) -> Vec<str> needs { AudioSys } {
     )
     let res: Vec<str> = []
     if n <= 0i32 { return res }
-    let s = std.text.from_utf8_slice(buf.slice(0u64, n.to_u64()).view_of()) catch { _ => return res }
+    let s = std.text.from_utf8_slice(buf.slice(0u64, n.to_u64()).view_of()) catch {
+        std.Malformed { .. } => return res
+    }
     let lines = s.lines()
     for i in 0u64..lines.len() {
         let line = lines[i].trim()
@@ -79,49 +100,47 @@ fn simple_hash_hex(s: str) -> str {
     std.enc.hex_str(std.bytes.of_str("${h}").view_of())
 }
 
-pub fn fetch_spotify_title(url: str) -> str needs { std.sys.Process } fails { AudioResolveError } {
-    let cmd = std.sys.command("curl.exe")
-    cmd.args.push("-s")
-    cmd.args.push("https://open.spotify.com/oembed?url=${url}")
-    let out = std.sys.Process.run(cmd) catch {
-        _ => fail .DownloadFailed { msg: "curl.exe failed for Spotify URL" }
+pub fn fetch_spotify_title(url: str) -> str needs { AudioSys } fails { AudioResolveError } {
+    let cmd = "curl.exe -fsSL \"https://open.spotify.com/oembed?url=${url}\""
+    let stdout = match move run_cmd_hidden(cmd) {
+        .Ok(s) => move s
+        .Err(_) => fail .DownloadFailed { msg: "curl.exe failed for Spotify URL" }
     }
-    let cur = std.json.Cursor.new(std.bytes.of_str(out.stdout).view_of())
+    let cur = std.json.Cursor.new(std.bytes.of_str(stdout).view_of())
     let title = cur.field("title").as_str() catch {
-        _ => fail .DownloadFailed { msg: "Could not read Spotify track title" }
+        std.json.Bad { .. } => fail .DownloadFailed { msg: "Could not read Spotify track title" }
     }
     title
 }
 
-pub fn download_with_ytdlp(query_or_url: str, cache_dir: str, tag: str) -> str needs { std.sys.Process, std.sys.Fs } fails { AudioResolveError } {
+pub fn download_with_ytdlp(query_or_url: str, cache_dir: str, tag: str) -> str needs { AudioSys, std.sys.Fs } fails { AudioResolveError } {
     std.sys.Fs.make_dir_all(cache_dir) catch {
-        _ => fail .DownloadFailed { msg: "Cannot create audio cache folder" }
+        std.sys.IoError { .. } => fail .DownloadFailed { msg: "Cannot create audio cache folder" }
     }
     let dest = std.path.join(cache_dir, "${tag}.m4a")
-    let already = std.sys.Fs.exists(dest) catch { _ => false }
+    let already = std.sys.Fs.exists(dest) catch { std.sys.IoError { .. } => false }
     if already {
         return dest
     }
 
-    let cmd = std.sys.command("yt-dlp")
-    cmd.args.push("-f")
-    cmd.args.push("bestaudio[ext=m4a]/bestaudio")
-    cmd.args.push("--no-playlist")
-    cmd.args.push("-o")
-    cmd.args.push(dest.clone())
-    cmd.args.push(query_or_url.clone())
-    let _ = std.sys.Process.run(cmd) catch {
-        std.sys.IoError { .. } => fail .MissingYtDlp
-        std.sys.Nonzero { .. } => fail .DownloadFailed { msg: "yt-dlp failed to fetch audio" }
+    let cmd = "yt-dlp.exe -f \"bestaudio[ext=m4a]/bestaudio\" --no-playlist -o \"${dest}\" \"${query_or_url}\""
+    match move run_cmd_hidden(cmd) {
+        .Ok(_) => {}
+        .Err(code) => {
+            if code == -1i32 {
+                fail .MissingYtDlp
+            }
+            fail .DownloadFailed { msg: "yt-dlp failed to fetch audio" }
+        }
     }
-    let created = std.sys.Fs.exists(dest) catch { _ => false }
+    let created = std.sys.Fs.exists(dest) catch { std.sys.IoError { .. } => false }
     if !created {
         fail .DownloadFailed { msg: "Audio file was not created by yt-dlp" }
     }
     dest
 }
 
-pub fn resolve_url_track(raw_url: str, cache_dir: str) -> Track needs { std.sys.Process, std.sys.Fs } fails { AudioResolveError } {
+pub fn resolve_url_track(raw_url: str, cache_dir: str) -> Track needs { AudioSys, std.sys.Fs } fails { AudioResolveError } {
     let url = raw_url.trim()
     if url.is_empty() { fail .InvalidUrl }
     let lower = std.text.ascii_lower_str(url)

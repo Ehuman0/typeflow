@@ -10,10 +10,11 @@ Package {
         Dep { name: "xml", source: .Blood }
     ]
     ffi: Ffi {
-        symbols: ["tf_audio_*", "tf_open_file_dialog"]
+        symbols: ["tf_audio_*", "tf_open_file_dialog", "tf_run_hidden", "tf_spawn_detached_hidden", "tf_set_window_icon"]
         windows: Link {
             c_sources: ["c/audio_engine.c"]
-            libs: ["winmm", "mfplat", "mfreadwrite", "mfuuid", "ole32", "comdlg32"]
+            libs: ["winmm", "mfplat", "mfreadwrite", "mfuuid", "ole32", "comdlg32", "user32", "gdi32"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }
     }
 }

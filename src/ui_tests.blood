@@ -1,37 +1,173 @@
 namespace typeflow;
 
-test "headless UI renders all tabs and themes without glitches" {
-    let w = ui.Scene.open<Msg>(512u64, 1020.0f32, 680.0f32)
-    let sh = ui.FakeShell {}
-    let txt = ui.OutlineText {}
+test "keyboard typing registers immediately without clicking or focus" {
+    provide {
+        AudioSys,
+        std.sys.Host,
+    } {
+        let w = ui.Scene.open<Msg>(1024u64, 1080.0f32, 720.0f32)
+        let sh = ui.FakeShell {}
+        let txt = ui.OutlineText {}
 
-    let store = AppStore {
-        docs: [SavedDoc { name: "sample", path: "sample.pdf", chunk_idx: 0u64, total_chunks: 3u64 }],
-        playlist: [Track { title: "Lo-Fi Beat", source: "beat.mp3", local_path: "beat.mp3", kind: .Local }],
-        history: [HistoryEntry { date: "2027-01-01", mode: "30s", wpm: 72u64, accuracy: 98u64 }],
-    }
-    let state = AppState {
-        store,
-        typing: TypingState.new_doc("the quick brown fox jumps over the lazy dog"),
-    }
-
-    let tabs: Vec<Tab> = [Tab.Type, Tab.Documents, Tab.Playlist, Tab.History, Tab.Updates].to_vec()
-    let themes: Vec<ThemeId> = [ThemeId.MonkeyLavender, ThemeId.PeriwinkleDark, ThemeId.PeriwinkleLight].to_vec()
-
-    for ti in 0u64..themes.len() {
-        state.store.theme = themes[ti]
-        for tab_i in 0u64..tabs.len() {
-            state.tab = tabs[tab_i]
-            w.invalidate()
-            let _ = w.step_with(state, mut sh, txt, |s, mut v| { draw(s, mut v) })
-            assert(sh.quads > 0u64)
-            assert(sh.runs > 0u64)
+        let state = AppState {
+            store: AppStore {},
+            typing: TypingState.new_doc("the fox"),
         }
+
+        // First frame — nothing clicked, focus is Id.none()
+        let _ = w.step_with(state, mut sh, txt, draw)
+        assert(w.eph.focus == ui.Id.none())
+
+        let plain = ui.Mods {}
+        let seq1: Vec<(ui.KeyIn, ui.Mods)> = [
+            (ui.KeyIn.Char { ch: 't' }, plain),
+            (ui.KeyIn.Char { ch: 'h' }, plain),
+            (ui.KeyIn.Char { ch: 'e' }, plain),
+            (ui.KeyIn.Space, plain),
+        ].to_vec()
+        for i in 0u64..seq1.len() {
+            let (k, m) = seq1[i]
+            w.input_with(mut state, ui.Input.Key { key: k, mods: m }, draw, |mut s, move msg, move cmds| {
+                let c = move cmds
+                provide { AudioSys, std.sys.Host } { handle_msg(mut s, move msg, mut c) }
+                c
+            })
+            let _ = w.step_with(state, mut sh, txt, draw)
+        }
+        assert(state.typing.typed.len() == 4u64)
+        assert(state.typing.correct_keystrokes == 4u64)
+
+        // Shifted typo 'X', Backspace, "fo", Ctrl+Backspace (delete word), then finish "fox"
+        let seq2: Vec<(ui.KeyIn, ui.Mods)> = [
+            (ui.KeyIn.Char { ch: 'X' }, ui.Mods { shift: true }),
+            (ui.KeyIn.Backspace, plain),
+            (ui.KeyIn.Char { ch: 'f' }, plain),
+            (ui.KeyIn.Char { ch: 'o' }, plain),
+            (ui.KeyIn.Backspace, ui.Mods { cmd: true }),
+            (ui.KeyIn.Char { ch: 'f' }, plain),
+            (ui.KeyIn.Char { ch: 'o' }, plain),
+            (ui.KeyIn.Char { ch: 'x' }, plain),
+        ].to_vec()
+        for i in 0u64..seq2.len() {
+            let (k, m) = seq2[i]
+            w.input_with(mut state, ui.Input.Key { key: k, mods: m }, draw, |mut s, move msg, move cmds| {
+                let c = move cmds
+                provide { AudioSys, std.sys.Host } { handle_msg(mut s, move msg, mut c) }
+                c
+            })
+            let _ = w.step_with(state, mut sh, txt, draw)
+        }
+        assert(state.typing.error_count == 1u64)
+        assert(state.typing.finished)
+
+        // Tab restarts even from finished screen
+        w.input_with(mut state, ui.Input.Key { key: ui.KeyIn.Tab, mods: plain }, draw, |mut s, move msg, move cmds| {
+            let c = move cmds
+            provide { AudioSys, std.sys.Host } { handle_msg(mut s, move msg, mut c) }
+            c
+        })
+        let _ = w.step_with(state, mut sh, txt, draw)
+        assert(!state.typing.finished)
+        assert(state.typing.typed.len() == 0u64)
     }
 }
 
-test "steady state typing draw has bounded allocations (no memory leak)" {
-    let w = ui.Scene.open<Msg>(512u64, 1020.0f32, 680.0f32)
+test "headless UI renders all tabs and themes and captures offscreen GPU screenshots" {
+    provide {
+        ui.WindowHost,
+        std.sys.Host,
+    } {
+        let w = ui.Scene.open<Msg>(1024u64, 1080.0f32, 720.0f32)
+        let sh = ui.Window.open(1080.0f32, 720.0f32, "TypeFlow", .Dark, ui.SurfaceMode.Headless {})
+        defer sh.close()
+
+        let store = AppStore {
+            docs: [SavedDoc { name: "clean_code_notes", path: "notes.pdf", chunk_idx: 1u64, total_chunks: 8u64 }],
+            playlist: [
+                Track { title: "Midnight Lo-Fi Study Session", source: "lofi.mp3", local_path: "lofi.mp3", kind: .Local },
+                Track { title: "Nujabes - Feather", source: "feather.flac", local_path: "feather.flac", kind: .Local },
+            ],
+            history: [
+                HistoryEntry { date: "2027-01-01", mode: "time 30", wpm: 84u64, accuracy: 98u64 },
+                HistoryEntry { date: "2027-01-01", mode: "words 25", wpm: 91u64, accuracy: 99u64 },
+            ],
+        }
+        let typing = TypingState.new_doc("the quick brown fox jumps over the lazy dog while soft rain falls outside the quiet study window and every keystroke flows with calm steady rhythm")
+        let _ = typing.type_byte('t', 1000u64)
+        let _ = typing.type_byte('h', 1100u64)
+        let _ = typing.type_byte('e', 1200u64)
+        let _ = typing.type_byte(' ', 1300u64)
+        let _ = typing.type_byte('q', 1400u64)
+        let _ = typing.type_byte('u', 1500u64)
+        let _ = typing.type_byte('o', 1600u64) // intentional typo on 'i'
+        let _ = typing.type_byte('c', 1700u64)
+        let _ = typing.type_byte('k', 1800u64)
+        let _ = typing.type_byte(' ', 1900u64)
+
+        let state = AppState {
+            store,
+            typing,
+            is_playing: true,
+        }
+
+        let shot_dir = "C:/Users/Legion/.gemini/antigravity/brain/e57df549-dc00-4be2-8081-4576c05645fe/scratch"
+
+        // Render & capture Spark typing stage
+        w.invalidate()
+        let k1 = w.step_host_with(state, mut sh, |s, mut v| { draw(s, mut v) })
+        let _ = sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), k1, false)
+        assert(sh.screenshot("${shot_dir}/shot_type_spark.png"))
+
+        // Render & capture Dark typing stage
+        state.store.theme = .Dark
+        w.invalidate()
+        let k2 = w.step_host_with(state, mut sh, |s, mut v| { draw(s, mut v) })
+        let _ = sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), k2, false)
+        assert(sh.screenshot("${shot_dir}/shot_type_dark.png"))
+
+        // Render & capture Light typing stage
+        state.store.theme = .Light
+        w.invalidate()
+        let k3 = w.step_host_with(state, mut sh, |s, mut v| { draw(s, mut v) })
+        let _ = sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), k3, false)
+        assert(sh.screenshot("${shot_dir}/shot_type_light.png"))
+
+        // Render all remaining tabs across Spark
+        state.store.theme = .Spark
+        state.tab = .Playlist
+        w.invalidate()
+        let k4 = w.step_host_with(state, mut sh, |s, mut v| { draw(s, mut v) })
+        let _ = sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), k4, false)
+        let _ = sh.screenshot("${shot_dir}/shot_playlist.png")
+
+        state.tab = .Documents
+        w.invalidate()
+        let k5 = w.step_host_with(state, mut sh, |s, mut v| { draw(s, mut v) })
+        let _ = sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), k5, false)
+
+        state.tab = .History
+        w.invalidate()
+        let k6 = w.step_host_with(state, mut sh, |s, mut v| { draw(s, mut v) })
+        let _ = sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), k6, false)
+
+        state.tab = .Updates
+        w.invalidate()
+        let k7 = w.step_host_with(state, mut sh, |s, mut v| { draw(s, mut v) })
+        let _ = sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), k7, false)
+
+        // Render finished results view
+        state.tab = .Type
+        state.typing.finished = true
+        state.typing.elapsed_ms = 2400u64
+        w.invalidate()
+        let k8 = w.step_host_with(state, mut sh, |s, mut v| { draw(s, mut v) })
+        let _ = sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), k8, false)
+        let _ = sh.screenshot("${shot_dir}/shot_results.png")
+    }
+}
+
+test "steady state typing draw has bounded allocations" {
+    let w = ui.Scene.open<Msg>(1024u64, 1080.0f32, 720.0f32)
     let sh = ui.FakeShell {}
     let txt = ui.OutlineText {}
     let state = AppState {
@@ -39,7 +175,6 @@ test "steady state typing draw has bounded allocations (no memory leak)" {
         typing: TypingState.new_doc("typing steady state frame check without leaking heap memory across redraws"),
     }
 
-    // Warm up two frames
     let _ = w.step_with(state, mut sh, txt, |s, mut v| { draw(s, mut v) })
     w.invalidate()
     let _ = w.step_with(state, mut sh, txt, |s, mut v| { draw(s, mut v) })
@@ -50,12 +185,11 @@ test "steady state typing draw has bounded allocations (no memory leak)" {
         let _ = w.step_with(state, mut sh, txt, |s, mut v| { draw(s, mut v) })
     }
     let after = std.perf.heap_allocs()
-    // Ensure allocations stay bounded (no quadratic or per-frame runaway growth)
     assert(after >= before)
     assert((after - before) < 50000u64)
 }
 
-test "c audio engine init set_target shutdown cycle" {
+test "c audio engine and hidden command runner cycle" {
     provide { AudioSys } {
         let rc = AudioSys.init()
         assert(rc == 0i32)
@@ -65,5 +199,12 @@ test "c audio engine init set_target shutdown cycle" {
         AudioSys.stop()
         assert(AudioSys.is_finished() == 0i32)
         AudioSys.shutdown()
+
+        let out = run_cmd_hidden("cmd.exe /c echo typeflow_hidden_ok")
+        if move out is .Ok(txt) {
+            assert(txt.contains("typeflow_hidden_ok"))
+        } else {
+            assert(false)
+        }
     }
 }

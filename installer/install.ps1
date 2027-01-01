@@ -24,11 +24,11 @@ $sc.Save()
 $regPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\TypeFlow"
 New-Item -Path $regPath -Force | Out-Null
 Set-ItemProperty -Path $regPath -Name "DisplayName" -Value "TypeFlow"
-Set-ItemProperty -Path $regPath -Name "DisplayVersion" -Value "0.1.0"
+Set-ItemProperty -Path $regPath -Name "DisplayVersion" -Value "0.2.0"
 Set-ItemProperty -Path $regPath -Name "Publisher" -Value "TypeFlow"
 Set-ItemProperty -Path $regPath -Name "InstallLocation" -Value $installDir
 Set-ItemProperty -Path $regPath -Name "DisplayIcon" -Value $dstExe
-Set-ItemProperty -Path $regPath -Name "UninstallString" -Value "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$dstUninst`""
+Set-ItemProperty -Path $regPath -Name "UninstallString" -Value "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$dstUninst`""
 Set-ItemProperty -Path $regPath -Name "NoModify" -Value 1 -Type DWord
 Set-ItemProperty -Path $regPath -Name "NoRepair" -Value 1 -Type DWord
 

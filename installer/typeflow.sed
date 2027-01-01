@@ -13,9 +13,9 @@ RebootMode=N
 InstallPrompt=Install TypeFlow on this Windows PC?
 DisplayLicense=
 FinishMessage=TypeFlow has been installed! You can launch it from the Start Menu.
-TargetName=C:\Users\Legion\.gemini\antigravity\scratch\typeflow\TypeFlow-Setup.exe
+TargetName=D:\typeflow\TypeFlow-Setup.exe
 FriendlyName=TypeFlow Installer
-AppLaunched=powershell.exe -NoProfile -ExecutionPolicy Bypass -File install.ps1
+AppLaunched=powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File install.ps1
 PostInstallCmd=<None>
 AdminQuietInstCmd=
 UserQuietInstCmd=
@@ -25,8 +25,8 @@ FILE0="typeflow.exe"
 FILE1="install.ps1"
 FILE2="uninstall.ps1"
 [SourceFiles]
-SourceFiles0=C:\Users\Legion\.gemini\antigravity\scratch\typeflow\
-SourceFiles1=C:\Users\Legion\.gemini\antigravity\scratch\typeflow\installer\
+SourceFiles0=D:\typeflow\
+SourceFiles1=D:\typeflow\installer\
 [SourceFiles0]
 %FILE0%=
 [SourceFiles1]
